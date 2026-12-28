@@ -1,0 +1,23 @@
+# This builder's checks, and its module (rivalschools.builder) as a release for a tag vX.Y.Z, by the workflow all pak builders
+# share.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  builder:
+    uses: openkumite/ok_pak_common/.github/workflows/builder.yml@d353251d5b4e4159ea3942187f6139f91fb60688
+    permissions:
+      contents: write
