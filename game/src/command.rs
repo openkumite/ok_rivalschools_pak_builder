@@ -97,11 +97,13 @@ impl Presses {
         }
         let Some(mut at) = (PAST - REST..PAST).rev().find(|&i| self.dirs[i] == last) else { return false };
         let first = PAST.saturating_sub(REST + STEP * motion.len());
+        // (one that goes the same way twice: a shorter one would be taken for it)
+        let twice = (1..motion.len()).any(|i| motion[..i].contains(&motion[i]));
         for (i, &want) in before.iter().enumerate().rev() {
             match (first..at).rev().find(|&k| self.dirs[k] == want) {
                 Some(k) => at = k,
                 // (a diagonal in the middle is easily missed on a keyboard)
-                None if i > 0 && want % 2 == 1 => {}
+                None if i > 0 && want % 2 == 1 && !twice => {}
                 None => return false,
             }
         }
@@ -143,6 +145,8 @@ mod tests {
         assert!(!after(&[5, 2, 3, 6], LP).found(&c("236+HP")));
         assert!(after(&[6, 2, 3], LP).found(&c("623+LP")) && !after(&[2, 3], LP).found(&c("623+LP")));
         assert!(after(&[2, 3, 6, 2, 3], LK).found(&c("23623+LK")));
+        // (an uppercut out of a crouch is no super attack)
+        assert!(!after(&[2, 6, 2, 3], LK).found(&c("23623+LK")));
         assert!(after(&[5], LP | HP).found(&c("LP+HP")) && !after(&[5], LP).found(&c("LP+HP")));
         assert!(Command::parse("N+LP/HP/LK/HK").is_none());
     }

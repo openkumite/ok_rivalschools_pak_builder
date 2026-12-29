@@ -39,7 +39,7 @@ pub struct RivalSchools;
 
 /// Whether the game uses a file of the converter's pack. The story, its voices and the movies stay on the disc.
 fn used(path: &str, music: bool) -> bool {
-    let pictures = ["title", "menu_00", "selp2_", "vs"].map(|p| format!("textures/images/{p}"));
+    let pictures = ["images/title", "images/menu_00", "images/selp2_", "images/vs", "images/cont", "interface/"].map(|p| format!("textures/{p}"));
     path.starts_with("models/")
         || path.starts_with("sounds/")
         || path.starts_with("music/comn") && music

@@ -108,13 +108,65 @@ fn two_rounds_win_and_training_heals() {
     assert_eq!(f.fighters[1].life, LIFE);
 }
 
+#[test]
+fn a_rising_move_lands_also_when_it_is_left_in_the_air() {
+    let (d, l) = (button::DOWN, button::LEFT);
+    for then in [0, 4] {
+        let mut f = close(Mode::Versus);
+        motion(&mut f, &[d, d | l, l], 2);
+        assert!(matches!(f.fighters[0].act, Act::Attack(2)));
+        for _ in 0..60 {
+            if f.fighters[0].pos.y < 0.6 {
+                f.tick(&Input::default());
+            }
+        }
+        assert!(f.fighters[0].pos.y > 0.5);
+        hold(&mut f, then, 0, 12);
+        assert_eq!(matches!(f.fighters[0].act, Act::Attack(2)), then == 0);
+        hold(&mut f, 0, 0, 90);
+        assert_eq!((f.fighters[0].act, f.fighters[0].pos.y), (Act::Stand, 0.));
+    }
+}
+
+#[test]
+fn a_blow_that_lands_goes_on_and_a_waiting_move_strikes_back() {
+    let (d, l, r) = (button::DOWN, button::LEFT, button::RIGHT);
+    let one = LIFE - 15;
+    for x in [0.45, 5.] {
+        let mut f = close(Mode::Versus);
+        f.fighters[1].pos.x = x;
+        motion(&mut f, &[d, d | r, r], 4);
+        let first = f.fighters[0].act;
+        assert!(matches!(first, Act::Attack(_)));
+        let mut second = false;
+        for _ in 0..60 {
+            f.tick(&Input::default());
+            second |= matches!(f.fighters[0].act, Act::Attack(_)) && f.fighters[0].act != first;
+        }
+        assert_eq!((second, f.fighters[0].act), (x < 1., Act::Stand));
+    }
+
+    let mut f = close(Mode::Versus);
+    motion(&mut f, &[d, d | l, l], 4);
+    hold(&mut f, 0, 0, 10);
+    assert_eq!(f.fighters[1].life, LIFE);
+    hold(&mut f, 0, 1, 25);
+    assert_eq!((f.fighters[0].life, f.fighters[1].life), (LIFE, one));
+}
+
 /// Plays a match of the computer against itself; everything stays in bounds, and somebody wins.
 fn watch(mut f: Fight) -> Vec<i32> {
     let mut trail = vec![];
+    let mut story: [Vec<String>; 2] = Default::default();
     for _ in 0..60 * 400 {
         f.tick(&Input::default());
-        for p in &f.fighters {
-            assert!(p.pos.is_finite() && p.pos.length() < 30., "{:?} at {}", p.act, p.pos);
+        for (p, story) in f.fighters.iter().zip(&mut story) {
+            let now = if let fight::Act::Attack(n) = p.act { p.kit.moves[n].name.clone() } else { format!("{:?}", p.act) };
+            if !story.last().is_some_and(|s| s.starts_with(&(now.clone() + " "))) {
+                story.push(format!("{now} {:.1}", p.pos.y));
+            }
+            let last = &story[story.len().saturating_sub(12)..];
+            assert!(p.pos.is_finite() && p.pos.length() < 30., "{:?} at {} after {last:?}", p.act, p.pos);
             assert!((0..=LIFE).contains(&p.life) && (0..=900).contains(&p.gauge));
         }
         if f.ticks.is_multiple_of(60) {
@@ -146,7 +198,7 @@ fn all_fighters_of_a_pak_fight() -> Result<()> {
     });
     let mut g = Rival::open()?;
     let size = [960., 720.];
-    for k in [Key::Start, Key::Start, Key::Right, Key::Start, Key::Right, Key::Start] {
+    for k in [Key::Start, Key::Start, Key::Right, Key::Start, Key::Right, Key::Start, Key::Start] {
         g.tick(&key(k))?;
         g.draw(size)?;
     }
@@ -193,5 +245,36 @@ fn all_fighters_of_a_pak_fight() -> Result<()> {
         g.go(Page::Arena);
         g.draw(size)?;
     }
+    Ok(())
+}
+
+#[test]
+fn cloth_hangs_and_lags_behind() -> Result<()> {
+    use data::{Swing, Swung};
+    use glam::{Mat4, Quat, Vec3};
+    let swing = |more: &str| -> Result<Swing> { Ok(serde_json::from_str(&format!(r#"{{"inertia": 1.8, "gravity": 0.005, "spring": 0, "damp": 0.12, "x": [-1.5, 0.7]{more}}}"#))?) };
+    let (free, sways, straight) = (swing("")?, swing(r#", "y": [-0.8, 0.8]"#)?, swing(r#", "straight": true"#)?);
+    let still = Mat4::IDENTITY;
+    let run = |w: &Swing, s: &mut Swung, on: &dyn Fn(f32) -> Mat4, leg, held, ticks: u32| {
+        for t in 0..ticks {
+            let r = w.step(s, &on(t as f32), Vec3::ZERO, leg, held);
+            assert!(r.is_finite() && (-1.501..=0.701).contains(&s.at.x), "{}", s.at);
+        }
+        s.at
+    };
+    // it comes to rest at one end of its way, wherever it began
+    let start = || Swung::new(Quat::from_rotation_x(-0.3));
+    let rest = run(&free, &mut start(), &|_| still, None, false, 600);
+    assert_eq!(rest, run(&free, &mut Swung::default(), &|_| still, None, false, 600));
+    // a thigh, or the piece above at its end, leaves it less way
+    let leg = run(&free, &mut start(), &|_| still, Some(-1.), false, 600);
+    let held = run(&straight, &mut start(), &|_| still, None, true, 600);
+    assert!(leg.x >= -0.571 && held.x >= -0.001, "{leg} {held}");
+    // one that starts to run to the side moves only what sways; a jump to another place moves nothing
+    let side = |t: f32| Mat4::from_translation(Vec3::X * 0.03 * t);
+    assert_eq!(run(&free, &mut start(), &side, None, false, 5).y, 0.);
+    assert!(run(&sways, &mut start(), &side, None, false, 5).y.abs() > 0.01);
+    let away = |t: f32| Mat4::from_translation(Vec3::X * if t < 2. { 0. } else { 5. });
+    assert_eq!(run(&sways, &mut start(), &away, None, false, 5), run(&sways, &mut start(), &|_| still, None, false, 5));
     Ok(())
 }
