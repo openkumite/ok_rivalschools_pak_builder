@@ -5,21 +5,28 @@ mod fight;
 mod ui;
 mod view;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use data::{Catalog, Kit, Pick, COUNT};
 use fight::{Cue, Fight, Mode, LIFE};
-use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, SoundFile};
+use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, SoundFile, TouchButton, TouchPlace};
 use std::rc::Rc;
 
-const MENU: [(&str, &str); 5] = [
-    ("ARCADE", "Beat eight teams, one after another"),
-    ("VS CPU", "Choose both teams and the arena"),
-    ("VS PLAYER", "Two players on this computer"),
-    ("TRAINING", "The other one stands still, the vigor gauge is full"),
-    ("WATCH", "The computer plays both"),
+/// An entry of the main menu: the original's own, or one with words of this game beside the original's picture.
+struct Entry {
+    mode: Mode,
+    look: &'static str,
+    own: bool,
+    name: &'static str,
+    about: [&'static str; 3],
+}
+const MENU: [Entry; 5] = [
+    Entry { mode: Mode::Arcade, look: "game", own: false, name: "", about: [""; 3] },
+    Entry { mode: Mode::Versus, look: "versus", own: false, name: "", about: [""; 3] },
+    Entry { mode: Mode::Cpu, look: "option", own: true, name: "VS COM", about: ["Choose both teams and", "the stage and fight", "against the computer."] },
+    Entry { mode: Mode::Training, look: "training", own: false, name: "", about: [""; 3] },
+    Entry { mode: Mode::Watch, look: "extra", own: true, name: "WATCH", about: ["Lean back:", "the computer plays", "both teams."] },
 ];
-const MODES: [Mode; 5] = [Mode::Arcade, Mode::Cpu, Mode::Versus, Mode::Training, Mode::Watch];
-const PAUSE: [&str; 3] = ["RESUME", "CHOOSE FIGHTERS", "TITLE"];
+const PAUSE: [&str; 3] = ["RESUME", "SELECT", "TITLE"];
 /// The matches of the arcade mode; the last two are always Raizo and Hyo.
 const LADDER: usize = 8;
 const BOSSES: [usize; 2] = [14, 15];
@@ -32,10 +39,17 @@ struct Art {
     menu: u32,
     sparks: u32,
     words: u32,
+    pieces: u32,
+    select: u32,
+    fire: u32,
+    go_on: u32,
+    /// Each side's fighter and its partner.
     portraits: u32,
+    versus: u32,
 }
-const ART: Art = Art { title: 1, menu: 2, sparks: 3, words: 4, portraits: 5 };
-const FACES: u32 = 10;
+const ART: Art = Art { title: 1, menu: 2, sparks: 3, words: 4, pieces: 5, select: 6, fire: 7, go_on: 8, portraits: 10, versus: 14 };
+/// The faces beside the bars, each for the left and for the right.
+const FACES: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -44,6 +58,8 @@ enum Page {
     /// Each side's fighter, then its partner.
     Select(usize),
     Arena,
+    /// The two teams, before the fight.
+    Versus,
     Battle,
     /// After the arcade mode: won, or lost and asked to go on.
     End(bool),
@@ -51,6 +67,7 @@ enum Page {
 
 struct Rival {
     data: Catalog,
+    pieces: ui::Pieces,
     view: view::View,
     page: Page,
     cursor: usize,
@@ -67,12 +84,29 @@ struct Rival {
     pauser: u8,
     choice: usize,
     /// The portraits that are loaded.
-    portraits: [Option<usize>; 2],
+    portraits: [Option<usize>; 4],
+    faced: [Option<usize>; 4],
     tune: Option<usize>,
 }
 
 fn cycle(n: usize, by: isize, len: usize) -> usize {
     (n as isize + by).rem_euclid(len as isize) as usize
+}
+
+/// The buttons on a touch screen: the four attacks, and the pairs that are hard to press with one thumb: a throw, a step
+/// aside and a team up.
+fn touch_buttons() -> Vec<TouchButton> {
+    let (lp, hp, lk, hk) = (4, 8, 1, 2);
+    let list = [
+        (TouchPlace::Left, "LP", lp),
+        (TouchPlace::Top, "HP", hp),
+        (TouchPlace::Bottom, "LK", lk),
+        (TouchPlace::Right, "HK", hk),
+        (TouchPlace::TopLeft, "LP+HP", lp | hp),
+        (TouchPlace::TopRight, "LK+HK", lk | hk),
+        (TouchPlace::BottomRight, "LP+LK", lp | lk),
+    ];
+    list.map(|(place, label, buttons)| TouchButton { place, label: label.into(), buttons }).into()
 }
 
 impl Rival {
@@ -82,12 +116,23 @@ impl Rival {
         view::image(ART.menu, "assets/textures/images/menu_00.png")?;
         view::image(ART.sparks, "assets/sparks.png")?;
         view::image(ART.words, "assets/words.png")?;
+        view::image(ART.fire, "assets/textures/images/vsp_00.png")?;
+        view::image(ART.go_on, "assets/textures/images/cont.png")?;
+        let [pieces, select] = data.interface.as_slice() else { bail!("this pak needs to be built again") };
+        view::image(ART.select, &format!("assets/{}", select.file))?;
+        let pieces = ui::Pieces::load(pieces.clone())?;
         for i in 0..COUNT {
-            view::image(FACES + i as u32, &ui::face(&data, i))?;
+            for side in 0..2 {
+                view::image(FACES + (2 * i + side) as u32, &ui::face(&data, i, side))?;
+            }
         }
+        // (the menus are used with the same buttons)
+        sdk::touch_pad(touch_buttons());
+        sdk::touch_menu(false);
         let pick = |id, partner| Pick { id, costume: 0, partner };
         Ok(Self {
             data,
+            pieces,
             view: Default::default(),
             page: Page::Title,
             cursor: 0,
@@ -102,7 +147,8 @@ impl Rival {
             paused: false,
             pauser: 0,
             choice: 0,
-            portraits: [None; 2],
+            portraits: [None; 4],
+            faced: [None; 4],
             tune: None,
         })
     }
@@ -136,14 +182,13 @@ impl Rival {
 
     fn go(&mut self, page: Page) {
         (self.page, self.clock, self.paused) = (page, 0, false);
-        if page != Page::Battle {
+        if !matches!(page, Page::Battle | Page::Versus) {
             self.game = None;
             self.kits.clear();
             sdk::share_keyboard(false);
         }
         sdk::duck(false);
         sdk::release_keys();
-        sdk::touch_menu(page != Page::Battle);
     }
 
     /// A model costs a moment to read, and a rematch needs the same ones.
@@ -185,7 +230,7 @@ impl Rival {
         let seed = self.clock.wrapping_mul(0x9e37_79b9) ^ (picks[0].id * 31 + picks[1].id) as u32;
         self.game = Some(Fight::new(mode, level, seed, kits));
         self.shown = [LIFE; 2];
-        self.go(Page::Battle);
+        self.go(Page::Versus);
         sdk::share_keyboard(mode == Mode::Versus);
         Ok(())
     }
@@ -284,10 +329,14 @@ impl Rival {
         match self.page {
             Page::Title if back => sdk::exit(""),
             Page::Title if !arrow => self.go(Page::Mode),
+            Page::Mode if matches!(key, Key::Left | Key::Right) => {
+                // (three on the left, two on the right)
+                self.cursor = if self.cursor < 3 { (self.cursor + 3).min(MENU.len() - 1) } else { self.cursor - 3 };
+            }
             Page::Mode if arrow => self.cursor = cycle(self.cursor, by, MENU.len()),
             Page::Mode if back => self.go(Page::Title),
             Page::Mode if confirm => {
-                if MODES[self.cursor] == Mode::Watch {
+                if MENU[self.cursor].mode == Mode::Watch {
                     self.watch()?;
                 } else {
                     self.go(Page::Select(0));
@@ -297,8 +346,13 @@ impl Rival {
                 let pick = &mut self.picks[step / 2];
                 let of = if step % 2 == 0 { &mut pick.id } else { &mut pick.partner };
                 match key {
-                    Key::Left | Key::Right => *of = cycle(*of, by, COUNT),
-                    Key::Up | Key::Down => *of = cycle(*of, 5 * by, COUNT),
+                    _ if arrow => {
+                        *of = ui::beside(*of, key);
+                        // (a partner is another one)
+                        if step % 2 == 1 && pick.partner == pick.id {
+                            pick.partner = ui::beside(pick.id, key);
+                        }
+                    }
                     Key::Button(n @ (0 | 1)) if step % 2 == 0 => {
                         pick.costume = cycle(pick.costume, if n == 0 { -1 } else { 1 }, Catalog::costumes(pick.id));
                     }
@@ -307,13 +361,18 @@ impl Rival {
                         if step % 2 == 1 && pick.partner == pick.id {
                             return Ok(());
                         }
-                        match (step, MODES[self.cursor]) {
+                        match (step, MENU[self.cursor].mode) {
                             (1, Mode::Arcade) => {
                                 self.new_ladder();
                                 self.start(Mode::Arcade)?;
                             }
                             (3, _) => self.go(Page::Arena),
-                            _ => self.go(Page::Select(step + 1)),
+                            _ => {
+                                if step % 2 == 0 && pick.partner == pick.id {
+                                    pick.partner = ui::beside(pick.id, Key::Right);
+                                }
+                                self.go(Page::Select(step + 1));
+                            }
                         }
                     }
                     _ => {}
@@ -325,7 +384,8 @@ impl Rival {
             }
             Page::Arena if arrow => self.arena = cycle(self.arena, by, self.data.arenas.len()),
             Page::Arena if back => self.go(Page::Select(3)),
-            Page::Arena if confirm => self.start(MODES[self.cursor])?,
+            Page::Arena if confirm => self.start(MENU[self.cursor].mode)?,
+            Page::Versus if confirm || back => self.go(Page::Battle),
             Page::End(won) if confirm && !won => self.start(Mode::Arcade)?,
             Page::End(_) if confirm || back => self.go(Page::Title),
             _ => {}
@@ -365,6 +425,7 @@ impl Rival {
                     }
                     self.menu(Key::Start)?;
                 }
+                Page::Versus if self.clock > 150 => self.go(Page::Battle),
                 Page::End(false) if self.left() == 0 => self.go(Page::Title),
                 _ => {}
             }
@@ -382,11 +443,16 @@ impl Rival {
             (Page::Arena, _) => self.view.preview(&self.data, self.arena, self.clock)?,
             _ => {
                 sdk::scene::show(None);
-                for i in 0..2 {
-                    let id = self.picks[i].id;
-                    if self.portraits[i] != Some(id) && matches!(self.page, Page::Select(_) | Page::End(_)) {
-                        view::image(ART.portraits + i as u32, &ui::portrait(id))?;
-                        self.portraits[i] = Some(id);
+                let picks = self.picks;
+                let ids = [picks[0].id, picks[0].partner, picks[1].id, picks[1].partner];
+                let (files, base, loaded): (fn(usize) -> String, _, _) = match self.page {
+                    Page::Select(_) | Page::End(_) => (ui::portrait_file, ART.portraits, &mut self.portraits),
+                    Page::Versus => (ui::versus_file, ART.versus, &mut self.faced),
+                    _ => (ui::portrait_file, 0, &mut [None; 4]),
+                };
+                for (i, (id, now)) in ids.into_iter().zip(loaded).enumerate() {
+                    if base > 0 && now.replace(id) != Some(id) {
+                        view::image(base + i as u32, &files(id))?;
                     }
                 }
             }

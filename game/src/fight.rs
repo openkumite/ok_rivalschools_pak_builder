@@ -1,27 +1,36 @@
 //! A fight, 60 ticks a second: the original's moves, blows, throws and falls, by its rules where they are known.
 //! Lengths are metres. The same presses give the same fight on every computer.
 use crate::command::{direction, Presses, HK, HP, LK, LP};
-use crate::data::{Guard, Hit, Kind, Kit, Move, Pose, To};
+use crate::data::{moved, Area, Blow, Cancel, Guard, Hit, Hurt, Kind, Kit, Move, Next, Pose, Thing, To, BONES, LIMBS};
 use glam::{Mat4, Vec2, Vec3};
 use kumite_sdk::{button, Input};
 use std::rc::Rc;
 
 pub const LIFE: i32 = 200;
-pub const SECONDS: u32 = 60;
+pub const SECONDS: u32 = 99;
 pub const LEVELS: i32 = 9;
 /// The rounds that win, and the last one a draw may lead to.
 pub const WINS: u8 = 2;
 const LAST_ROUND: u8 = 5;
 /// The levels a partner's help takes, and the life a partner without an attack gives back.
-const TEAM_LEVELS: i32 = 2;
+pub const TEAM_LEVELS: i32 = 2;
+/// What both begin a match with.
+const START_LEVELS: i32 = 3;
 const HEAL: i32 = 50;
 /// How far from the middle the arena ends. shortcut: the original's limit is not known; read it from the program.
 const EDGE: f32 = 14.;
-/// Between a thrower and the one thrown, and from how far a grab reaches.
+/// Between a partner and the one it strikes, and from how far a grab reaches.
 const HELD: f32 = 0.85;
 const GRAB: f32 = 1.15;
 const JUMP: (f32, f32) = (0.192, 0.009);
 const FALL: f32 = 0.005;
+/// How far a bat or a sword goes on from the hand.
+const REACH: f32 = 0.4;
+/// shortcut: whether the original measures a blow before or after the two are pushed apart is not known; a rising punch from
+/// close by misses by this much without it.
+const SLACK: f32 = 0.07;
+/// How far a tick of a move that follows the other one turns it.
+const TURNS: f32 = std::f32::consts::TAU * 230. / 4096.;
 /// The part of the damage taken away by the blows before it in a combo, in 32nds, and by a low life (percent).
 const SCALE: [i32; 11] = [0, 1, 2, 4, 6, 10, 14, 18, 20, 22, 22];
 const GUTS: [(i32, i32); 6] = [(6, 12), (11, 10), (21, 8), (31, 6), (41, 4), (51, 2)];
@@ -79,6 +88,15 @@ pub enum Word {
     Team,
     First,
 }
+/// How a round was won.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Win {
+    Victory,
+    Perfect,
+    Team,
+    Time,
+    Vigor,
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Spark {
     pub at: Vec3,
@@ -86,13 +104,26 @@ pub struct Spark {
     pub guard: bool,
     pub big: bool,
 }
-#[derive(Clone, Copy, Debug)]
+/// A thing thrown, of a move of a kit.
+#[derive(Clone)]
 pub struct Bolt {
     pub at: Vec3,
     pub way: Vec3,
     pub owner: usize,
-    pub strong: bool,
+    /// How far around it strikes.
+    pub size: f32,
     pub age: u32,
+    face: Vec2,
+    of: Rc<Kit>,
+    from: (usize, usize),
+    /// The tick of the move it is from.
+    clock: f32,
+    struck: Vec<(u8, f32)>,
+}
+impl Bolt {
+    fn thing(&self) -> &Thing {
+        &self.of.moves[self.from.0].things[self.from.1]
+    }
 }
 /// The partner while it helps.
 #[derive(Clone)]
@@ -102,6 +133,12 @@ pub struct Helper {
     pub face: Vec2,
     pub pose: Pose,
     clip: usize,
+    tick: f32,
+}
+impl Helper {
+    pub fn models(&self) -> &[[usize; 2]] {
+        self.kit.models(self.clip, self.tick)
+    }
 }
 
 #[derive(Clone)]
@@ -132,15 +169,21 @@ pub struct Fighter {
     tick: f32,
     rate: f32,
     blend: (f32, f32),
+    /// how far each tick of the blend walks
+    first: Vec3,
+    /// the way of a straight flight; whether it is turning to the other one
+    heading: Option<Vec2>,
+    turning: bool,
+    /// it has leapt after the other one since it left the ground
+    chased: bool,
     before: Pose,
     /// The ticks of the act.
     clock: f32,
     left: f32,
     landing: &'static str,
     bounces: bool,
-    /// The blows left of the attack, and when the next may land.
-    blows: u8,
-    next: f32,
+    /// Of each blow of the attack: how often it may still land, and from when on.
+    struck: Vec<(u8, f32)>,
     touched: bool,
     presses: Presses,
 }
@@ -156,6 +199,8 @@ pub struct Fight {
     pub time: u32,
     pub round: u8,
     pub wins: [u8; 2],
+    /// How each side won its rounds.
+    pub won: [Vec<Win>; 2],
     /// To the right of the picture: x and z.
     pub right: Vec2,
     pub cues: Vec<Cue>,
@@ -168,6 +213,8 @@ pub struct Fight {
     seed: u32,
     plans: [Plan; 2],
     held: [u16; 2],
+    /// The way from the first to the second when they came to push each other.
+    met: Option<Vec2>,
 }
 
 /// What a fighter of the computer does for some ticks.
@@ -189,6 +236,10 @@ fn turned(v: Vec2, by: f32) -> Vec2 {
     let (c, s) = Vec2::from_angle(by * TURN).into();
     Vec2::new(v.x * c + v.y * s, v.y * c - v.x * s)
 }
+/// To the side, up and ahead of who faces this way, in the arena.
+fn along(face: Vec2, v: Vec3) -> Vec3 {
+    flat(face) * v.z + Vec3::new(face.y, 0., -face.x) * v.x + Vec3::Y * v.y
+}
 /// Where a fighter's model stands.
 pub fn place(pos: Vec3, face: Vec2) -> Mat4 {
     let (x, z) = (Vec3::new(face.y, 0., -face.x), flat(face));
@@ -208,7 +259,7 @@ impl Fighter {
             act: Act::Stand,
             air: false,
             life: LIFE,
-            gauge: 0,
+            gauge: START_LEVELS * 100,
             combo: 0,
             taken: 0,
             helper: None,
@@ -221,12 +272,15 @@ impl Fighter {
             tick: 0.,
             rate: 1.,
             blend: (0., 0.),
+            first: Vec3::ZERO,
+            heading: None,
+            turning: false,
+            chased: false,
             clock: 0.,
             left: 0.,
             landing: "common_017",
             bounces: false,
-            blows: 0,
-            next: 0.,
+            struck: vec![],
             touched: false,
             presses: Presses::default(),
             kit,
@@ -235,12 +289,14 @@ impl Fighter {
     }
     fn act(&mut self, act: Act) {
         (self.act, self.clock) = (act, 0.);
+        (self.heading, self.turning) = (None, false);
     }
     /// Plays a clip of a kit from a tick, blended with the pose before it.
     fn show(&mut self, of: &Rc<Kit>, clip: usize, from: f32, rate: f32, blend: f32) {
         self.before = self.pose.clone();
         (self.clip, self.tick, self.rate, self.blend) = (clip, from, rate, (0., blend));
         self.of = of.clone();
+        self.first = Vec3::ZERO;
     }
     fn play(&mut self, name: &str, rate: f32, blend: f32) {
         let kit = self.kit.clone();
@@ -252,6 +308,19 @@ impl Fighter {
             self.play(name, rate, blend);
         }
         self.rate = rate;
+    }
+    /// Plays a move's clip: the step of its first pose is walked while it blends.
+    fn next(&mut self, kit: &Rc<Kit>, n: &Next) {
+        self.show(kit, n.clip, n.start, 1., n.blend);
+        if !n.stays {
+            self.first = kit.travel(n.clip, n.start) / (n.blend + 1.);
+        }
+    }
+    /// The clip that comes in the next tick, if there is one.
+    fn goes_on(&mut self, kit: &Rc<Kit>, list: &[Next]) {
+        if let Some(n) = list.iter().find(|n| n.at == self.clock + 1.) {
+            self.next(kit, n);
+        }
     }
     fn stand(&mut self) {
         self.act(Act::Stand);
@@ -285,6 +354,7 @@ impl Fighter {
         // (then its first picture for a tick: a blow's first tick is counted from that one)
         if self.blend.0 <= self.blend.1 {
             self.blend.0 += 1.;
+            self.pos += self.way(Vec3::new(self.first.x, 0., self.first.z));
             return vec![];
         }
         let clip = &self.of.clips[self.clip];
@@ -293,7 +363,7 @@ impl Fighter {
         let sounds = clip.sounds.iter().filter(|s| s.0 > from && s.0 <= to || s.0 == 0. && from == 0.).map(|s| s.1);
         let sounds = sounds.collect();
         let walked = self.of.travel(self.clip, to.min(clip.ticks)) - self.of.travel(self.clip, from);
-        self.pos += flat(self.face) * walked.z + Vec3::new(self.face.y, 0., -self.face.x) * walked.x;
+        self.pos += self.way(Vec3::new(walked.x, 0., walked.z));
         self.tick = if to < clip.ticks {
             to
         } else if clip.loops {
@@ -305,7 +375,7 @@ impl Fighter {
     }
     fn set_pose(&mut self) {
         // (in a clip of another fighter's file its own hair and clothes hang as they are made)
-        let bones = crate::data::BONES + 15;
+        let bones = BONES + 15;
         self.pose = self.of.pose(self.clip, self.tick);
         self.pose.truncate(if Rc::ptr_eq(&self.of, &self.kit) { usize::MAX } else { bones });
         self.pose.extend(self.kit.model.nodes.iter().skip(self.pose.len()).map(|n| (n.t, n.r)));
@@ -317,14 +387,29 @@ impl Fighter {
             }
         }
     }
+    /// The extra models it wears now.
+    pub fn models(&self) -> &[[usize; 2]] {
+        if Rc::ptr_eq(&self.of, &self.kit) {
+            self.kit.models(self.clip, self.tick)
+        } else {
+            &[]
+        }
+    }
     /// The places of its bones in the arena.
     pub fn bones(&self) -> Vec<Vec3> {
         let at = place(self.pos, self.face);
         // (its own bones, also in a clip of the partner's or the thrower's)
-        self.kit.nodes(&self.pose).iter().skip(crate::data::BONES).map(|m| (at * *m).w_axis.truncate()).collect()
+        self.kit.nodes(&self.pose).iter().skip(BONES).map(|m| (at * *m).w_axis.truncate()).collect()
     }
     fn gain(&mut self, points: i32) {
         self.gauge = (self.gauge + points).clamp(0, LEVELS * 100);
+    }
+    /// Out of a move in the air: it falls on as fast as the move flew.
+    fn leaves(&mut self) {
+        let Act::Attack(n) = self.act else { return };
+        if let Some((step, _)) = moved(&self.kit.moves[n].path, self.clock).filter(|_| self.air) {
+            (self.vel, self.gravity) = (self.way(step).clamp(Vec3::splat(-0.4), Vec3::new(0.4, JUMP.0, 0.4)), JUMP.1);
+        }
     }
     fn stance(&self) -> usize {
         if self.air {
@@ -333,12 +418,40 @@ impl Fighter {
             usize::from(self.crouch)
         }
     }
+    /// To the side, up and ahead of it, in the arena.
+    fn way(&self, v: Vec3) -> Vec3 {
+        along(self.face, v)
+    }
+    /// Stands where its body is: a clip may have carried it away from there.
+    fn settle(&mut self, clip: &str) {
+        let hip = |of: &Kit, pose: &Pose| of.nodes(pose)[BONES].w_axis.truncate();
+        let was = hip(&self.kit, &self.pose);
+        let will = hip(&self.kit, &self.kit.pose(self.kit.clip(clip), 0.));
+        self.pos += self.way(Vec3::new(was.x - will.x, 0., was.z - will.z));
+    }
     fn damage(&self, points: i32) -> i32 {
         let percent = self.life * 100 / LIFE;
         let guts = GUTS.iter().find(|g| percent < g.0).map_or(0, |g| g.1);
         let less = SCALE[usize::from(self.combo).min(SCALE.len() - 1)] + self.kit.defence + guts;
         (points * 52 / 32 - points * less / 32).max(1)
     }
+}
+
+/// How often each blow may land.
+fn fresh(blows: &[Blow]) -> Vec<(u8, f32)> {
+    blows.iter().map(|b| (b.hit.hits.max(1), 0.)).collect()
+}
+/// A blow can land at a tick of its move.
+fn strikes(b: &Blow, left: Option<&(u8, f32)>, clock: f32) -> bool {
+    !b.answers && clock >= b.at && clock < b.at + b.ticks && left.is_some_and(|&(n, from)| n > 0 && clock >= from)
+}
+/// Where the area of a blow at a place meets a fighter's body.
+fn touches(p: Vec3, a: &Area, h: &Hurt, bones: &[Vec3]) -> Option<Vec3> {
+    let meets = |q: &Vec3| {
+        let wide = Vec2::new(p.x - q.x, p.z - q.z).length() < (a.radius + h.radius) / 1000. + SLACK;
+        wide && p.y - a.down / 1000. < q.y + h.up / 1000. && p.y + a.up / 1000. > q.y - h.down / 1000.
+    };
+    h.bones.iter().map(|&b| bones[b]).find(meets).map(|q| (p + q) * 0.5)
 }
 
 impl Fight {
@@ -354,7 +467,9 @@ impl Fight {
             time: SECONDS * 60,
             round: 1,
             wins: [0; 2],
+            won: Default::default(),
             right: Vec2::X,
+            met: None,
             cues: vec![],
             sparks: vec![],
             bolts: vec![],
@@ -394,6 +509,16 @@ impl Fight {
         let won = self.wins.iter().position(|&w| w >= WINS);
         (self.clock > 260 && (won.is_some() || self.round >= LAST_ROUND)).then_some(won)
     }
+    fn how(&self, i: usize) -> Win {
+        let f = &self.fighters[i];
+        match f.act {
+            _ if self.time == 0 => Win::Time,
+            _ if f.life >= LIFE => Win::Perfect,
+            Act::Call | Act::Team => Win::Team,
+            Act::Attack(n) | Act::Throw(n) if f.kit.moves[n].levels > 0 => Win::Vigor,
+            _ => Win::Victory,
+        }
+    }
     fn cpu(&self, side: usize) -> bool {
         self.mode == Mode::Watch || side == 1 && matches!(self.mode, Mode::Arcade | Mode::Cpu)
     }
@@ -432,6 +557,8 @@ impl Fight {
             self.stop -= 1;
             return;
         }
+        // a blow is measured by the picture before: that is the one its first tick meets
+        let seen = [0, 1].map(|i| self.fighters[i].bones());
         for i in 0..2 {
             self.decide(i);
             let sounds = self.fighters[i].advance();
@@ -443,7 +570,7 @@ impl Fight {
             self.fighters[i].set_pose();
         }
         if self.phase == Phase::Play || matches!(self.phase, Phase::Over(_)) {
-            self.blows();
+            self.blows(&seen);
             self.fly();
         }
         let axis = self.fighters[1].pos - self.fighters[0].pos;
@@ -480,6 +607,8 @@ impl Fight {
                     };
                     if let Some(i) = won {
                         self.wins[i] += 1;
+                        let how = self.how(i);
+                        self.won[i].push(how);
                     }
                     (self.phase, self.clock) = (Phase::Over(won), 0);
                 }
@@ -503,13 +632,7 @@ impl Fight {
     /// The move the presses, or the computer, start now: in the list's order, which is the original's.
     fn wanted(&self, i: usize, counter: bool) -> Option<usize> {
         let f = &self.fighters[i];
-        let fits = |m: &Move| {
-            (m.kind == Kind::Counter) == counter
-                && m.from[f.stance()]
-                && (!m.running || f.act == Act::Run)
-                && f.gauge >= i32::from(m.levels) * 100
-                && (m.kind != Kind::Throw || self.near(i, m.from[2]))
-        };
+        let fits = |m: &Move| m.counter == counter && m.from[f.stance()] && (!m.running || f.act == Act::Run) && f.gauge >= i32::from(m.levels) * 100 && (!m.takes() || self.near(i, m.from[2]));
         if let Some(n) = self.plans[i].start {
             return Some(n).filter(|&n| fits(&f.kit.moves[n]));
         }
@@ -519,15 +642,15 @@ impl Fight {
     fn near(&self, i: usize, air: bool) -> bool {
         let (f, o) = (&self.fighters[i], &self.fighters[1 - i]);
         let gap = o.pos - f.pos;
-        o.air == air && !o.safe() && (air || !o.hurt() || o.act == Act::Guard) && Vec2::new(gap.x, gap.z).length() < GRAB && gap.y.abs() < 0.8
+        o.air == air && !o.safe() && (air || !o.hurt() || o.act == Act::Guard) && Vec2::new(gap.x, gap.z).length() < GRAB && gap.y.abs() < if f.air == air { 0.8 } else { 1.3 }
     }
 
     fn start(&mut self, i: usize, n: usize) {
         let f = &mut self.fighters[i];
         let kit = f.kit.clone();
         let m = &kit.moves[n];
-        let (clip, from) = m.clips[0];
-        f.show(&kit, clip, from, 1., m.blend);
+        f.leaves();
+        f.next(&kit, &m.clips[0]);
         f.act(Act::Attack(n));
         f.presses.take();
         f.gain(-100 * i32::from(m.levels));
@@ -535,16 +658,57 @@ impl Fight {
             // (a strong move keeps its fighter where the clip says)
             f.slide.1 = 0.;
         }
-        let gauge = m.hit.as_ref().map_or(0, |h| h.gauge);
+        let gauge = m.blows.first().map_or(0, |b| b.hit.gauge);
         f.gain(GAUGE.get(usize::from(gauge & 127)).map_or(0, |g| g[0]));
-        (f.blows, f.touched, f.next) = (m.hit.as_ref().map_or(0, |h| h.hits), false, 0.);
+        (f.struck, f.touched) = (fresh(&m.blows), false);
         let word = match m.kind {
-            Kind::Counter => Some(Word::Counter),
+            _ if m.counter => Some(Word::Counter),
             _ if m.levels > 0 => Some(Word::Burning),
             _ => None,
         };
         if let Some(word) = word {
             self.word = Some((word, i, self.ticks));
+        }
+        self.perform(i, n);
+    }
+
+    /// What a move does in the tick that comes: its next clip, what it throws, its flight.
+    fn perform(&mut self, i: usize, n: usize) {
+        let other = self.fighters[1 - i].pos;
+        let f = &mut self.fighters[i];
+        let kit = f.kit.clone();
+        let m = &kit.moves[n];
+        let now = f.clock + 1.;
+        f.goes_on(&kit, &m.clips[1..]);
+        for (k, t) in m.things.iter().enumerate().filter(|t| t.1.at == now) {
+            let bones = f.bones();
+            let middle = |list: &[usize]| (!list.is_empty()).then(|| list.iter().map(|&b| bones[b]).sum::<Vec3>() / list.len() as f32);
+            let ahead = middle(&t.bones[0]).map_or(0., |p| (p - f.pos).dot(flat(f.face)));
+            let mut at = f.pos + f.way(t.place + Vec3::Z * ahead);
+            if let Some(p) = middle(&t.bones[1]) {
+                at.y = p.y + t.place.y;
+            }
+            let size = t.blows.iter().flat_map(|b| &b.hit.areas).map(|a| a.radius).fold(100., f32::max) / 1000.;
+            let struck = fresh(&t.blows);
+            self.bolts.push(Bolt { at, way: Vec3::ZERO, owner: i, size, age: 0, face: f.face, of: kit.clone(), from: (n, k), clock: now - 1., struck });
+            self.cues.push(Cue::Common(36));
+        }
+        f.turning |= m.turns.iter().any(|t| (t[0]..=t[1]).contains(&now));
+        if f.turning {
+            let to = Vec2::new(other.x - f.pos.x, other.z - f.pos.z);
+            let by = f.face.angle_to(to);
+            // (not a number when they stand in one place)
+            let step = if by.is_finite() { by.clamp(-TURNS, TURNS) } else { 0. };
+            f.face = Vec2::from_angle(step).rotate(f.face).normalize();
+            f.turning = by.abs() > TURNS;
+        }
+        if let Some((step, straight)) = moved(&m.path, now) {
+            (f.vel, f.gravity) = (Vec3::ZERO, 0.);
+            let face = f.face;
+            let heading = if straight { *f.heading.get_or_insert(face) } else { face };
+            f.heading = straight.then_some(heading);
+            f.pos += along(heading, step);
+            f.air |= step.y > 0.;
         }
     }
 
@@ -558,11 +722,11 @@ impl Fight {
         if f.gauge < TEAM_LEVELS * 100 {
             return false;
         }
-        f.show(&partner, m.clips[0].0, m.clips[0].1, 1., m.blend);
+        f.next(&partner, &m.clips[0]);
         f.act(Act::Call);
         f.presses.take();
         f.gain(-100 * TEAM_LEVELS);
-        (f.blows, f.touched, f.next) = (1, false, 0.);
+        (f.struck, f.touched) = (fresh(&m.blows), false);
         self.word = Some((Word::Team, i, self.ticks));
         true
     }
@@ -619,8 +783,10 @@ impl Fight {
             }
             Act::Attack(n) => self.attack(i, n),
             Act::Call => {
+                let partner = f.partner.clone();
+                f.goes_on(&partner, partner.team.as_ref().map_or(&[], |m| &m.clips[1..]));
                 if f.ended() {
-                    if f.partner.team.as_ref().is_some_and(|m| m.hit.is_none()) {
+                    if f.partner.team.as_ref().is_some_and(|m| m.blows.is_empty()) {
                         self.team(i, false);
                     } else {
                         f.stand();
@@ -631,6 +797,7 @@ impl Fight {
             Act::Throw(n) => {
                 let kit = f.kit.clone();
                 let Some(t) = &kit.moves[n].throw else { return };
+                f.goes_on(&kit, &t.then);
                 if let Some(&(_, points)) = t.damage.iter().find(|d| d.0 == f.clock) {
                     self.wound(1 - i, points);
                 }
@@ -640,12 +807,13 @@ impl Fight {
                     self.drop(1 - i);
                 }
                 let f = &mut self.fighters[i];
-                if f.ended() {
-                    if f.air || f.pos.y > 0. {
-                        (f.air, f.vel, f.gravity) = (true, Vec3::ZERO, JUMP.1);
+                let (clock, next) = (f.clock, t.then.last().map_or(0., |n| n.at));
+                if f.ended() && clock >= next.max(last) {
+                    if f.air {
                         f.act(Act::Jump);
                         f.keep("common_109", 1., 4.);
                     } else {
+                        f.settle("own_001");
                         f.stand();
                     }
                     if self.fighters[1 - i].act == Act::Held {
@@ -684,6 +852,7 @@ impl Fight {
         if dir > 6 {
             let speed = [-1.2, 0., 2.4][usize::from(dir) - 7] / 42.;
             f.vel = flat(f.face) * speed + Vec3::Y * JUMP.0;
+            f.chased = false;
             (f.air, f.gravity, f.crouch) = (true, JUMP.1, false);
             f.play("common_108", 1., 2.);
             f.act(Act::Jump);
@@ -730,10 +899,11 @@ impl Fight {
         let kit = self.fighters[i].kit.clone();
         let m = &kit.moves[n];
         let f = &mut self.fighters[i];
-        let tick = f.clock - m.blend;
+        // (the ticks of its first clip, which its cancels are counted in)
+        let tick = f.clock - m.blend + m.clips[0].start;
         // two buttons pressed not quite together
         if f.clock <= 4. {
-            let two = |m: &Move| m.command.buttons.count_ones() > 1 && m.kind != Kind::Counter;
+            let two = |m: &Move| m.command.buttons.count_ones() > 1 && !m.counter;
             if self.call_partner(i) {
                 return;
             }
@@ -750,32 +920,32 @@ impl Fight {
                 return;
             }
         }
-        if m.kind == Kind::Throw && tick == m.catch.max(1.) && self.near(i, m.from[2]) {
-            self.catch(i, n);
+        let holds = m.takes() || m.blows.is_empty() && m.catch.is_some_and(|[from, to]| (from..=to).contains(&tick));
+        if m.throw.is_some() && holds && self.near(i, m.takes() && m.from[2]) {
+            self.catch(i, n, None);
             return;
-        }
-        if m.shot.is_some_and(|s| s.tick == tick) {
-            let f = &self.fighters[i];
-            let hand = f.bones()[7];
-            let strong = m.levels > 0;
-            // (one from the air goes down to the ground)
-            let way = flat(f.face) * 0.13 - if f.air { Vec3::Y * 0.045 } else { Vec3::ZERO };
-            self.bolts.push(Bolt { at: hand + flat(f.face) * 0.3, way, owner: i, strong, age: 0 });
-            self.cues.push(Cue::Common(36));
         }
         for c in &m.cancels {
             let f = &self.fighters[i];
-            let landed = f.touched || m.hit.is_none();
+            let landed = f.touched || m.blows.is_empty();
             // a cancel from the first tick waits until the blow could land
-            let from = if c.at[0] < 1. { m.hit.as_ref().map_or(m.ticks * 0.5, |h| h.from + 1.) } else { c.at[0] };
+            let from = if c.at[0] < 1. { m.blows.first().map_or(m.end * 0.5, |b| b.at + 1. - m.blend + m.clips[0].start) } else { c.at[0] };
             if tick < from || tick > c.at[1] {
                 continue;
             }
             match c.to {
                 To::Chase { auto } => {
                     let o = &self.fighters[1 - i];
-                    if landed && o.act == Act::Fall && (auto || matches!(f.presses.dir(), 7..=9)) {
+                    // shortcut: once a flight; what stops the original from going on so for ever is not known
+                    let first = !(f.air && f.chased);
+                    if landed && first && o.act == Act::Fall && (auto || matches!(f.presses.dir(), 7..=9)) {
                         self.chase(i);
+                        return;
+                    }
+                }
+                To::Follow(to) => {
+                    if landed {
+                        self.start(i, to);
                         return;
                     }
                 }
@@ -786,7 +956,7 @@ impl Fight {
                         Some(n) => n == to,
                         None => f.presses.found(&t.command),
                     };
-                    if paid && asked && t.kind != Kind::Throw {
+                    if paid && asked && t.from[f.stance()] && (!t.takes() || self.near(i, t.from[2])) {
                         self.start(i, to);
                         return;
                     }
@@ -794,19 +964,15 @@ impl Fight {
             }
         }
         let f = &mut self.fighters[i];
-        if tick >= m.ticks {
-            if f.air {
-                f.act(Act::Jump);
-                f.play("common_109", 1., 5.);
-            } else {
-                f.stand();
-            }
-        } else if tick > 0. {
-            // the clips after the first
-            let (clip, at) = m.at(tick, &kit);
-            if clip != f.clip {
-                f.show(&kit, clip, at, 1., 0.);
-            }
+        if f.clock < m.end {
+            self.perform(i, n);
+        } else if f.air {
+            f.leaves();
+            f.act(Act::Jump);
+            f.play("common_109", 1., 5.);
+        } else {
+            f.settle("own_001");
+            f.stand();
         }
     }
 
@@ -816,24 +982,29 @@ impl Fight {
         let f = &mut self.fighters[i];
         let speed = ((Vec2::new(gap.x, gap.z).length() - 0.256) / 20.).clamp(0., 0.192);
         f.vel = flat(f.face) * speed + Vec3::Y * 0.384;
-        (f.air, f.gravity, f.crouch) = (true, 0.011, false);
+        (f.air, f.gravity, f.crouch, f.chased) = (true, 0.011, false, true);
         f.play("common_108", 1., 2.);
         f.act(Act::Jump);
         self.cues.push(Cue::Own(i, 22));
     }
 
-    /// The grab holds: both play the throw's clips, the caught one its thrower's.
-    fn catch(&mut self, i: usize, n: usize) {
+    /// The grab holds: both play the throw's clips, the caught one its thrower's. `gap`: they are where a blow found them.
+    fn catch(&mut self, i: usize, n: usize, gap: Option<f32>) {
         let kit = self.fighters[i].kit.clone();
         let Some(t) = &kit.moves[n].throw else { return };
         self.turn(i);
         let f = &mut self.fighters[i];
         f.show(&kit, t.clip, 0., 1., 0.);
         f.act(Act::Throw(n));
-        f.vel = Vec3::ZERO;
-        let (pos, face) = (f.pos, f.face);
-        f.air = false;
-        self.hold(1 - i, &kit, t.victim, pos + flat(face) * HELD, -face);
+        // (in the air both fall on, the throw ends on the ground)
+        (f.vel, f.gravity) = (Vec3::ZERO, if f.air { FALL } else { 0. });
+        if f.air && !t.close && !kit.moves[n].takes() {
+            (f.air, f.pos.y) = (false, 0.);
+        }
+        let (pos, face, air, gravity) = (f.pos, f.face, f.air, f.gravity);
+        let more = gap.filter(|_| !t.close).map_or(0., |g| g.clamp(0.7, 1.3) - 1.);
+        self.hold(1 - i, &kit, t.victim, pos + flat(face) * (t.gap + more), -face);
+        (self.fighters[1 - i].air, self.fighters[1 - i].gravity) = (air, gravity);
     }
     fn hold(&mut self, i: usize, kit: &Rc<Kit>, clip: usize, pos: Vec3, face: Vec2) {
         let o = &mut self.fighters[i];
@@ -846,6 +1017,8 @@ impl Fight {
     fn drop(&mut self, i: usize) {
         let f = &mut self.fighters[i];
         let hip = f.bones()[0].y;
+        // (where it falls next: neither clip begins where the throw left the body)
+        f.settle(if hip < 0.55 { "common_020" } else { "common_012" });
         // the ground where the clip left the body
         if hip < 0.55 {
             f.air = false;
@@ -870,7 +1043,7 @@ impl Fight {
         f.act(Act::Team);
         let (pos, face) = (f.pos, f.face);
         let clip = kit.clip("team_008");
-        f.helper = Some(Helper { pose: kit.pose(clip, 0.), clip, pos, face, kit: kit.clone() });
+        f.helper = Some(Helper { pose: kit.pose(clip, 0.), clip, tick: 0., pos, face, kit: kit.clone() });
         if hit {
             let victim = kit.team.as_ref().and_then(|m| m.throw.as_ref()).map_or(kit.clip("common_009"), |t| t.victim);
             self.hold(1 - i, &kit, victim, pos + flat(face) * HELD, -face);
@@ -884,7 +1057,8 @@ impl Fight {
             return;
         };
         let clip = &h.kit.clips[h.clip];
-        h.pose = h.kit.pose(h.clip, clock.min(clip.ticks));
+        h.tick = clock.min(clip.ticks);
+        h.pose = h.kit.pose(h.clip, h.tick);
         let walked = h.kit.travel(h.clip, clock.min(clip.ticks)) - h.kit.travel(h.clip, (clock - 1.).clamp(0., clip.ticks));
         h.pos += flat(h.face) * walked.z + Vec3::new(h.face.y, 0., -h.face.x) * walked.x;
         let sounds = clip.sounds.iter().filter(|s| s.0 == clock && s.1 < 32).map(|s| Cue::Common(s.1));
@@ -907,7 +1081,7 @@ impl Fight {
         }
         if done {
             let f = &mut self.fighters[i];
-            if kit.team.as_ref().is_some_and(|m| m.hit.is_none()) {
+            if kit.team.as_ref().is_some_and(|m| m.blows.is_empty()) {
                 f.life = (f.life + HEAL).min(LIFE);
             }
             f.helper = None;
@@ -932,14 +1106,24 @@ impl Fight {
     fn apart(&mut self) {
         let [a, b] = &mut self.fighters;
         let through = |f: &Fighter| matches!(f.act, Act::Throw(_) | Act::Held | Act::Team | Act::Lie | Act::Bounce);
+        // who strikes comes closer
+        let wide = |f: &Fighter| match f.act {
+            Act::Attack(n) if !f.kit.moves[n].blows.is_empty() => 0.24,
+            _ => 0.384,
+        };
         let gap = b.pos - a.pos;
         let flat_gap = Vec2::new(gap.x, gap.z);
-        let least = 0.77;
-        if !through(a) && !through(b) && gap.y.abs() < 1.3 && flat_gap.length() < least {
-            let way = flat_gap.try_normalize().unwrap_or(a.face);
-            let push = flat(way) * (least - flat_gap.length()) * 0.375;
+        let least = wide(a) + wide(b);
+        let lower = if gap.y > 0. { &*a } else { &*b };
+        let tall = if lower.crouch && !lower.air { 0.384 } else { 0.576 };
+        if !through(a) && !through(b) && gap.y.abs() < tall && flat_gap.length() < least {
+            // (the way they had when they met: nobody slides round the other one)
+            let way = *self.met.get_or_insert(flat_gap.try_normalize().unwrap_or(a.face));
+            let push = flat(way) * (least - flat_gap.length()) * if a.air || b.air { 0.375 } else { 0.75 };
             a.pos -= push;
             b.pos += push;
+        } else {
+            self.met = None;
         }
         for f in &mut self.fighters {
             let at = Vec2::new(f.pos.x, f.pos.z).clamp_length_max(EDGE);
@@ -968,54 +1152,75 @@ impl Fight {
                 f.act(Act::Bounce);
                 self.cues.push(Cue::Common(64));
             }
+            Act::Held => f.vel = Vec3::ZERO,
+            Act::Throw(n) => {
+                // what the throw still had to do, it does as they come down
+                let kit = f.kit.clone();
+                let clock = f.clock;
+                let left = kit.moves[n].throw.iter().flat_map(|t| &t.damage).filter(|d| d.0 > clock).map(|d| d.1).sum();
+                f.stand();
+                f.play("common_110", 1., 2.);
+                f.act(Act::Land);
+                f.left = 12.;
+                if left > 0 {
+                    self.wound(1 - i, left);
+                }
+                if self.fighters[1 - i].act == Act::Held {
+                    self.drop(1 - i);
+                }
+            }
+            // a hop: the move goes on
+            Act::Attack(n) if !f.kit.moves[n].lands && !f.kit.moves[n].from[2] => f.air = false,
             Act::Bounce => {
                 (f.air, f.vel, f.left) = (false, Vec3::ZERO, 10.);
                 f.act(Act::Lie);
             }
-            _ => {
+            act => {
                 f.stand();
                 f.play("common_110", 1., 2.);
                 f.act(Act::Land);
-                f.left = 6.;
+                f.left = if matches!(act, Act::Attack(n) if f.kit.moves[n].lands) { 12. } else { 6. };
             }
         }
     }
 
-    fn blows(&mut self) {
+    fn blows(&mut self, seen: &[Vec<Vec3>; 2]) {
         // both are measured before either is hurt
-        let hits = [0, 1].map(|i| self.reaches(i));
+        let hits = [0, 1].map(|i| self.reaches(i, &seen[i], &seen[1 - i]));
         for (i, hit) in hits.into_iter().enumerate() {
-            if let Some((hit, at)) = hit {
-                self.land(i, &hit, at, false);
+            if let Some((n, hit, at)) = hit {
+                self.land(i, &hit, at, Some(n));
             }
         }
     }
-    /// The blow of a fighter's attack that touches the other one now, and where.
-    fn reaches(&self, i: usize) -> Option<(Hit, Vec3)> {
+    /// The blow of a fighter's attack that touches the other one now: its number, itself, and where.
+    fn reaches(&self, i: usize, mine: &[Vec3], other: &[Vec3]) -> Option<(usize, Hit, Vec3)> {
         let (f, o) = (&self.fighters[i], &self.fighters[1 - i]);
         let m = match f.act {
             Act::Attack(n) => &f.kit.moves[n],
             Act::Call => f.partner.team.as_ref()?,
             _ => return None,
         };
-        let hit = m.hit.as_ref()?;
-        let tick = f.clock - m.blend;
-        if f.blows == 0 || o.safe() || tick < hit.from.max(f.next) || tick >= hit.from + hit.ticks.max(1.) {
+        if o.safe() {
             return None;
         }
-        let (mine, theirs) = (f.bones(), o.bones());
-        for a in &hit.areas {
-            let p = mine[a.bone];
-            for &b in &o.kit.hurt.bones {
-                let q = theirs[b];
-                let h = &o.kit.hurt;
-                let wide = Vec2::new(p.x - q.x, p.z - q.z).length() < (a.radius + h.radius) / 1000.;
-                if wide && p.y - a.down / 1000. < q.y + h.up / 1000. && p.y + a.up / 1000. > q.y - h.down / 1000. {
-                    return Some((hit.clone(), (p + q) * 0.5));
+        m.blows.iter().enumerate().rev().filter(|&(n, b)| strikes(b, f.struck.get(n), f.clock)).find_map(|(n, b)| {
+            let mut places = vec![];
+            for a in &b.hit.areas {
+                if !b.held {
+                    places.push(mine[a.bone]);
+                    continue;
                 }
+                // shortcut: how a thing lies in the hand is in the code that draws it. It goes on from the forearm of
+                // the hand or foot that is farthest ahead.
+                let ahead = |b: usize| (mine[b] - f.pos).dot(flat(f.face));
+                let end = LIMBS.into_iter().max_by(|&a, &b| ahead(a).total_cmp(&ahead(b))).unwrap_or(LIMBS[0]);
+                places.extend([mine[end], mine[end] + (mine[end] - mine[end - 1]).normalize_or_zero() * REACH]);
             }
-        }
-        None
+            let area = b.hit.areas.first()?;
+            let areas = b.hit.areas.iter().chain(std::iter::repeat(area));
+            places.iter().zip(areas).find_map(|(&p, a)| touches(p, a, &o.kit.hurt, other)).map(|at| (n, b.hit.clone(), at))
+        })
     }
 
     fn guards(&self, i: usize, hit: &Hit) -> bool {
@@ -1032,9 +1237,19 @@ impl Fight {
             }
     }
 
-    /// A blow lands on the other one. `shot`: not by the fighter's own hand.
-    fn land(&mut self, i: usize, hit: &Hit, at: Vec3, shot: bool) {
+    /// A blow lands on the other one: the body's of this number, or a thing's.
+    fn land(&mut self, i: usize, hit: &Hit, at: Vec3, blow: Option<usize>) {
         let v = 1 - i;
+        let shot = blow.is_none();
+        // struck while it waited for that: it strikes back
+        if let (false, Act::Attack(n)) = (shot, self.fighters[v].act) {
+            let (kit, f) = (self.fighters[v].kit.clone(), &self.fighters[v]);
+            let waits = |&(k, b): &(usize, &Blow)| b.answers && (b.at..b.at + b.ticks).contains(&f.clock) && f.struck[k].0 > 0;
+            if let Some((k, b)) = kit.moves[n].blows.iter().enumerate().find(waits) {
+                self.land(v, &b.hit, at, Some(k));
+                return;
+            }
+        }
         let guard = self.guards(v, hit);
         let special = match self.fighters[i].act {
             Act::Attack(n) => shot || self.fighters[i].kit.moves[n].kind != Kind::Attack,
@@ -1043,10 +1258,9 @@ impl Fight {
         let f = &mut self.fighters[i];
         let left = (f.of.clips[f.clip].ticks - f.tick + if f.air { 10. } else { 0. }).clamp(5., 35.);
         let (face, high, calls) = (f.face, f.air, f.act == Act::Call && !shot);
-        if !shot {
-            f.blows -= 1;
+        if let Some(left) = blow.and_then(|n| f.struck.get_mut(n)) {
+            *left = (left.0.saturating_sub(1), f.clock + hit.interval.clamp(6., 12.));
             f.touched = true;
-            f.next = f.clock + hit.interval.clamp(6., 12.);
         }
         let row = GAUGE[usize::from(hit.gauge & 127).min(GAUGE.len() - 1)];
         f.gain(if guard { 0 } else { row[1] });
@@ -1067,6 +1281,11 @@ impl Fight {
             self.first = true;
             self.word = Some((Word::First, i, self.ticks));
         }
+        // the throw such a blow is for
+        let holds = match self.fighters[i].act {
+            Act::Attack(n) if !shot && self.fighters[i].kit.moves[n].throw.is_some() => Some(n),
+            _ => None,
+        };
         let sound = match hit.sound {
             s @ 0..=8 => Cue::Common(32 + 2 * u16::from(s)),
             s @ 16..=25 => Cue::Own(i, u16::from(s)),
@@ -1075,11 +1294,18 @@ impl Fight {
         self.cues.push(sound);
         self.cues.push(Cue::Own(v, if heavy { 2 } else { 1 }));
         let f = &mut self.fighters[v];
-        let points = f.damage(hit.damage);
-        f.life = (f.life - points).max(0);
-        f.combo = f.combo.saturating_add(1);
-        f.taken += points;
+        if hit.damage > 0 {
+            let points = f.damage(hit.damage);
+            f.life = (f.life - points).max(0);
+            f.taken += points;
+            f.combo = f.combo.saturating_add(1);
+        }
         f.helper = None;
+        if let Some(n) = holds {
+            let gap = self.fighters[1 - i].pos - self.fighters[i].pos;
+            self.catch(i, n, Some(Vec2::new(gap.x, gap.z).length()));
+            return;
+        }
         self.react(v, hit, face, left, high);
     }
 
@@ -1191,40 +1417,30 @@ impl Fight {
         let mut bolts = std::mem::take(&mut self.bolts);
         bolts.retain_mut(|b| {
             b.age += 1;
+            b.clock += 1.;
+            let high = b.at.y;
+            b.way = moved(&b.thing().path, b.clock).map_or(Vec3::ZERO, |s| along(b.face, s.0));
             b.at += b.way;
-            let v = 1 - b.owner;
-            let o = &self.fighters[v];
-            let touch = !o.safe() && o.bones().iter().any(|p| p.distance(b.at) < if b.strong { 0.65 } else { 0.5 });
-            if touch {
-                // shortcut: the shots' own numbers are in the program's code; these are close to the special moves'.
-                let hit = Hit {
-                    from: 0.,
-                    ticks: 0.,
-                    damage: if b.strong { 34 } else { 14 },
-                    guard: Guard::Any,
-                    areas: vec![],
-                    reaction: if b.strong { 2 } else { 1 },
-                    push: if b.strong { 46. } else { 34. },
-                    lift: 0.,
-                    angle: 230.,
-                    height: 65,
-                    sound: 3,
-                    gauge: 131,
-                    hits: 1,
-                    interval: 0.,
-                };
-                self.land(b.owner, &hit, b.at, true);
+            let o = &self.fighters[1 - b.owner];
+            let now = b.thing().blows.iter().enumerate().rev().find(|(_, w)| w.at <= b.clock);
+            let touch = now.filter(|&(n, w)| !o.safe() && strikes(w, b.struck.get(n), b.clock));
+            let touch = touch.and_then(|(n, w)| Some((n, w.hit.clone(), w.hit.areas.iter().find_map(|a| touches(b.at, a, &o.kit.hurt, &o.bones()))?)));
+            if let Some((n, hit, at)) = touch {
+                b.struck[n] = (b.struck[n].0 - 1, b.clock + hit.interval.clamp(6., 12.));
+                self.land(b.owner, &hit, at, None);
+                if b.struck[n].0 == 0 {
+                    return false;
+                }
             }
-            !touch && b.age < 100 && b.at.y > 0.1
+            let down = b.at.y <= 0. && b.at.y < high;
+            !down && b.clock < b.thing().until && Vec2::new(b.at.x, b.at.z).length() < EDGE + 4.
         });
         // two shots end each other
-        if let [a, b] = bolts[..]
-            && a.owner != b.owner
-            && a.at.distance(b.at) < 0.7
-        {
-            self.sparks.push(Spark { at: (a.at + b.at) * 0.5, age: 0, guard: true, big: true });
-            bolts.clear();
-        }
+        let met = |a: &Bolt| bolts.iter().find(|b| a.owner != b.owner && a.at.distance(b.at) < a.size + b.size + 0.2).map(|b| (a.at + b.at) * 0.5);
+        let met: Vec<_> = bolts.iter().map(met).collect();
+        self.sparks.extend(met.iter().flatten().step_by(2).map(|&at| Spark { at, age: 0, guard: true, big: true }));
+        let mut met = met.iter();
+        bolts.retain(|_| met.next().is_some_and(Option::is_none));
         self.bolts = bolts;
     }
 
@@ -1236,17 +1452,19 @@ impl Fight {
         let (their, down) = (o.act, matches!(o.act, Act::Lie | Act::Rise | Act::Bounce));
         let threat = self.threat(i);
         let low = match their {
-            Act::Attack(n) => o.kit.moves[n].hit.as_ref().is_some_and(|h| h.guard == Guard::Crouching),
+            Act::Attack(n) => o.kit.moves[n].blows.iter().any(|b| b.hit.guard == Guard::Crouching),
             _ => false,
         };
         if let Act::Attack(n) = act {
             // goes on when it has landed
             if self.fighters[i].touched && self.random(100) < 10 + 5 * level {
-                let list = &kit.moves[n].cancels;
+                let stance = self.fighters[i].stance();
+                let can = |c: &&Cancel| !matches!(c.to, To::Move(n) if !kit.moves[n].from[stance]);
+                let list: Vec<_> = kit.moves[n].cancels.iter().filter(can).collect();
                 let pick = self.random(list.len() as u32) as usize;
                 self.plans[i].start = list.get(pick).and_then(|c| match c.to {
                     To::Move(n) => Some(n),
-                    To::Chase { .. } => None,
+                    To::Chase { .. } | To::Follow(_) => None,
                 });
                 if list.iter().any(|c| matches!(c.to, To::Chase { .. })) && self.random(3) > 0 {
                     self.plans[i].dir = 8;
@@ -1269,14 +1487,14 @@ impl Fight {
             return;
         }
         let stance = fighter.stance();
-        let can = |m: &Move| m.from[stance] && !m.running && m.kind != Kind::Counter && fighter.gauge >= i32::from(m.levels) * 100;
+        let can = |m: &Move| m.from[stance] && !m.running && !m.counter && fighter.gauge >= i32::from(m.levels) * 100;
         let of = |want: &dyn Fn(&Move) -> bool| -> Vec<usize> { (0..kit.moves.len()).filter(|&n| can(&kit.moves[n]) && want(&kit.moves[n])).collect() };
         let list = if gap < 1.15 && !down {
-            of(&|m| m.shot.is_none())
+            of(&|m| m.things.is_empty())
         } else if gap < 1.9 && !down {
-            of(&|m| m.shot.is_none() && m.kind != Kind::Throw)
+            of(&|m| m.things.is_empty() && m.kind != Kind::Throw)
         } else {
-            of(&|m| m.shot.is_some())
+            of(&|m| !m.things.is_empty())
         };
         let roll = self.random(100);
         let eager = if gap < 1.9 { 30 + 6 * level } else { 6 + level };
