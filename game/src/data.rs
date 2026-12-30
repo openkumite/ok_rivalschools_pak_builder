@@ -1,7 +1,7 @@
 //! The converter's manifest and models, as the fight and the picture need them.
 use crate::command::Command;
 use anyhow::{anyhow, ensure, Context, Result};
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use kumite_assets::console::formats::gltf_model::{self as glb, ModelData, Track};
 use kumite_sdk as sdk;
 use serde::Deserialize;
@@ -50,6 +50,12 @@ pub struct Bank {
     pub bank: String,
     ids: HashMap<String, String>,
 }
+impl Bank {
+    /// Its files by their numbers.
+    pub fn files(&self) -> HashMap<u16, String> {
+        self.ids.iter().filter_map(|(id, file)| Some((id.parse().ok()?, file.clone()))).collect()
+    }
+}
 #[derive(Deserialize)]
 pub struct Arena {
     pub name: String,
@@ -83,8 +89,10 @@ pub struct Hurt {
 
 impl Catalog {
     pub fn load() -> Result<Self> {
-        let data = sdk::file("assets/manifest.json").context("no asset index")?;
-        let c: Self = serde_json::from_slice(&data)?;
+        Self::parse(&sdk::file("assets/manifest.json").context("no asset index")?)
+    }
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let c: Self = serde_json::from_slice(data)?;
         ensure!(c.pack == "rival_schools" && c.format == 1 && c.fighters.len() == COUNT + ALTERNATES.len() && !c.arenas.is_empty(), "this pak needs to be built again");
         Ok(c)
     }
@@ -437,9 +445,11 @@ fn window(at: &serde_json::Value, end: f32) -> Option<[f32; 2]> {
 }
 
 impl Kit {
-    /// `costume`: also the model, in these clothes.
     pub fn load(entry: &Entry, costume: usize) -> Result<Self> {
-        let bytes = sdk::file(&format!("assets/{}", entry.file)).with_context(|| format!("no {}", entry.file))?;
+        Self::read(sdk::file(&format!("assets/{}", entry.file)).with_context(|| format!("no {}", entry.file))?, entry, costume)
+    }
+    /// `costume`: also the model, in these clothes.
+    pub fn read(bytes: Vec<u8>, entry: &Entry, costume: usize) -> Result<Self> {
         // (the loader keeps no model that is hidden by its size)
         let bytes = grown(bytes);
         let mut model = ModelData::from_glb_variant(&bytes, Some(costume as u32)).map_err(|e| anyhow!(e))?;
@@ -487,7 +497,7 @@ impl Kit {
         ensure!(kit.hurt.bones.iter().all(|&b| b < last), "a bone that is not there");
         let mut found = vec![];
         for r in raw {
-            if let Some(m) = kit.read(&r)? {
+            if let Some(m) = kit.read_move(&r)? {
                 if m.kind == Kind::Team {
                     kit.team.get_or_insert(m);
                 } else {
@@ -529,7 +539,7 @@ impl Kit {
     }
 
     /// None: a step, a jump or a turn, which the fight does itself, or a move from the back.
-    fn read(&self, r: &RawMove) -> Result<Option<Move>> {
+    fn read_move(&self, r: &RawMove) -> Result<Option<Move>> {
         let (Some(command), Some(clip)) = (Command::parse(&r.command), r.clip.as_deref()) else { return Ok(None) };
         let kind = match r.kind.as_str() {
             "attack" => Kind::Attack,
@@ -700,6 +710,36 @@ impl Kit {
             }
         }
         Vec3::ZERO
+    }
+    /// The nodes whose own part is not shown while these extra models are worn.
+    pub fn hidden(&self, worn: &[[usize; 2]]) -> Vec<usize> {
+        let off = self.extras.iter().filter(|e| worn.iter().all(|m| m[0] != **e));
+        off.chain(worn.iter().map(|m| &m[1])).copied().collect()
+    }
+    /// Its hair and clothes at rest, each with the thigh that lifts it.
+    pub fn swung(&self) -> Vec<(Swung, Option<usize>)> {
+        let named = |name: &str| self.model.nodes.iter().position(|n| n.name == name);
+        self.swings.iter().map(|(i, s)| (Swung::new(self.model.nodes[*i].r), s.thigh().and_then(named))).collect()
+    }
+    /// The turns of what swings, after some ticks.
+    pub fn swing(&self, swung: &mut [(Swung, Option<usize>)], at: Mat4, pose: &mut Pose, steps: u32) {
+        let mut now = self.nodes(pose);
+        for n in 0..swung.len() {
+            let (i, swing) = &self.swings[n];
+            let held = swing.straight && n > 0 && swung[n - 1].0.lowest;
+            let (s, thigh) = &mut swung[n];
+            let Some(parent) = self.model.nodes[*i].parent else { continue };
+            // (the thigh's turn about its x, the first of its three)
+            let leg = thigh.map(|t| Mat3::from_quat(pose[t].1).z_axis).map(|z| (-z.y).atan2(z.z));
+            let on = at * now[parent];
+            for _ in 0..steps {
+                pose[*i].1 = swing.step(s, &on, pose[*i].0, leg, held);
+            }
+            if steps == 0 {
+                pose[*i].1 = Quat::from_rotation_y(s.at.y) * Quat::from_rotation_x(s.at.x);
+            }
+            now[*i] = now[parent] * Mat4::from_rotation_translation(pose[*i].1, pose[*i].0);
+        }
     }
     /// The nodes of a pose, standing at the origin and facing +z.
     pub fn nodes(&self, pose: &Pose) -> Vec<Mat4> {

@@ -1,7 +1,8 @@
 //! Rival Schools for OpenKumite. Everything it shows and plays is from the player's own disc.
+#![cfg_attr(not(feature = "game"), allow(dead_code))]
 mod command;
-mod data;
-mod fight;
+pub mod data;
+pub mod fight;
 mod ui;
 mod view;
 
@@ -9,7 +10,7 @@ use anyhow::{bail, Result};
 use data::{Catalog, Kit, Pick, COUNT};
 use fight::{Cue, Fight, Mode, LIFE};
 use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, SoundFile, TouchButton, TouchPlace};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// An entry of the main menu: the original's own, or one with words of this game beside the original's picture.
 struct Entry {
@@ -75,7 +76,7 @@ struct Rival {
     arena: usize,
     clock: u32,
     game: Option<Fight>,
-    kits: Vec<(Pick, Rc<Kit>)>,
+    kits: Vec<(Pick, Arc<Kit>)>,
     /// The life the bars still show, running after the real one.
     shown: [i32; 2],
     bout: usize,
@@ -192,12 +193,12 @@ impl Rival {
     }
 
     /// A model costs a moment to read, and a rematch needs the same ones.
-    fn kit(&mut self, pick: Pick) -> Result<Rc<Kit>> {
+    fn kit(&mut self, pick: Pick) -> Result<Arc<Kit>> {
         if let Some((_, kit)) = self.kits.iter().find(|(p, _)| (p.id, p.costume) == (pick.id, pick.costume)) {
             return Ok(kit.clone());
         }
         let (entry, costume) = self.data.model(pick);
-        let kit = Rc::new(Kit::load(entry, costume)?);
+        let kit = Arc::new(Kit::load(entry, costume)?);
         self.kits.push((pick, kit.clone()));
         Ok(kit)
     }
@@ -220,7 +221,7 @@ impl Rival {
         // (only the models of this match stay)
         let used = |id, costume| picks.iter().any(|p| (p.id, p.costume) == (id, costume) || (p.partner, 0) == (id, costume));
         self.kits.retain(|(p, _)| used(p.id, p.costume));
-        let mut team = |p: Pick| -> Result<[Rc<Kit>; 2]> { Ok([self.kit(p)?, self.kit(Pick { id: p.partner, costume: 0, partner: 0 })?]) };
+        let mut team = |p: Pick| -> Result<[Arc<Kit>; 2]> { Ok([self.kit(p)?, self.kit(Pick { id: p.partner, costume: 0, partner: 0 })?]) };
         let kits = [team(picks[0])?, team(picks[1])?];
         let level = match mode {
             Mode::Arcade => 1 + self.bout as u32,

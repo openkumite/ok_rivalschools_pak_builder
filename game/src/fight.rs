@@ -4,7 +4,8 @@ use crate::command::{direction, Presses, HK, HP, LK, LP};
 use crate::data::{moved, Area, Blow, Cancel, Guard, Hit, Hurt, Kind, Kit, Move, Next, Pose, Thing, To, BONES, LIMBS};
 use glam::{Mat4, Vec2, Vec3};
 use kumite_sdk::{button, Input};
-use std::rc::Rc;
+pub mod guest;
+use std::sync::Arc;
 
 pub const LIFE: i32 = 200;
 pub const SECONDS: u32 = 99;
@@ -51,6 +52,13 @@ pub enum Phase {
     Play,
     /// The round is won by one, or by nobody.
     Over(Option<usize>),
+}
+/// What a fighter among those of other games would do with the other one, when the match lets it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ask {
+    /// The throw of a move, and how far off a blow found the other one.
+    Throw(usize, Option<f32>),
+    Team,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -114,7 +122,7 @@ pub struct Bolt {
     pub size: f32,
     pub age: u32,
     face: Vec2,
-    of: Rc<Kit>,
+    of: Arc<Kit>,
     from: (usize, usize),
     /// The tick of the move it is from.
     clock: f32,
@@ -124,11 +132,26 @@ impl Bolt {
     fn thing(&self) -> &Thing {
         &self.of.moves[self.from.0].things[self.from.1]
     }
+    /// False when it is over.
+    fn goes_on(&mut self) -> bool {
+        self.age += 1;
+        self.clock += 1.;
+        let high = self.at.y;
+        self.way = moved(&self.thing().path, self.clock).map_or(Vec3::ZERO, |s| along(self.face, s.0));
+        self.at += self.way;
+        let down = self.at.y <= 0. && self.at.y < high;
+        !down && self.clock < self.thing().until
+    }
+    /// The blow it can give now.
+    fn blow(&self) -> Option<(usize, &Blow)> {
+        let now = self.thing().blows.iter().enumerate().rev().find(|(_, w)| w.at <= self.clock);
+        now.filter(|&(n, w)| strikes(w, self.struck.get(n), self.clock))
+    }
 }
 /// The partner while it helps.
 #[derive(Clone)]
 pub struct Helper {
-    pub kit: Rc<Kit>,
+    pub kit: Arc<Kit>,
     pub pos: Vec3,
     pub face: Vec2,
     pub pose: Pose,
@@ -143,8 +166,8 @@ impl Helper {
 
 #[derive(Clone)]
 pub struct Fighter {
-    pub kit: Rc<Kit>,
-    pub partner: Rc<Kit>,
+    pub kit: Arc<Kit>,
+    pub partner: Arc<Kit>,
     pub pos: Vec3,
     /// Where it looks: x and z, a unit long.
     pub face: Vec2,
@@ -164,7 +187,7 @@ pub struct Fighter {
     /// The slide after a blow, and the ticks left of it.
     slide: (Vec3, f32),
     // the clip: whose it is, its number, its tick, its speed; and what it is blended from
-    of: Rc<Kit>,
+    of: Arc<Kit>,
     clip: usize,
     tick: f32,
     rate: f32,
@@ -188,6 +211,7 @@ pub struct Fighter {
     presses: Presses,
 }
 
+#[derive(Clone)]
 pub struct Fight {
     pub mode: Mode,
     pub level: u32,
@@ -215,6 +239,9 @@ pub struct Fight {
     held: [u16; 2],
     /// The way from the first to the second when they came to push each other.
     met: Option<Vec2>,
+    /// The second one stands for a fighter of another game: whoever would be caught is asked for.
+    alone: bool,
+    asks: Option<Ask>,
 }
 
 /// What a fighter of the computer does for some ticks.
@@ -247,7 +274,7 @@ pub fn place(pos: Vec3, face: Vec2) -> Mat4 {
 }
 
 impl Fighter {
-    fn new(kit: Rc<Kit>, partner: Rc<Kit>, side: usize) -> Self {
+    fn new(kit: Arc<Kit>, partner: Arc<Kit>, side: usize) -> Self {
         let clip = kit.clip("own_001");
         let pose = kit.pose(clip, 0.);
         let x = if side == 0 { -1. } else { 1. };
@@ -292,7 +319,7 @@ impl Fighter {
         (self.heading, self.turning) = (None, false);
     }
     /// Plays a clip of a kit from a tick, blended with the pose before it.
-    fn show(&mut self, of: &Rc<Kit>, clip: usize, from: f32, rate: f32, blend: f32) {
+    fn show(&mut self, of: &Arc<Kit>, clip: usize, from: f32, rate: f32, blend: f32) {
         self.before = self.pose.clone();
         (self.clip, self.tick, self.rate, self.blend) = (clip, from, rate, (0., blend));
         self.of = of.clone();
@@ -304,20 +331,20 @@ impl Fighter {
     }
     /// Goes on with a clip, or starts it.
     fn keep(&mut self, name: &str, rate: f32, blend: f32) {
-        if self.clip != self.kit.clip(name) || !Rc::ptr_eq(&self.of, &self.kit) {
+        if self.clip != self.kit.clip(name) || !Arc::ptr_eq(&self.of, &self.kit) {
             self.play(name, rate, blend);
         }
         self.rate = rate;
     }
     /// Plays a move's clip: the step of its first pose is walked while it blends.
-    fn next(&mut self, kit: &Rc<Kit>, n: &Next) {
+    fn next(&mut self, kit: &Arc<Kit>, n: &Next) {
         self.show(kit, n.clip, n.start, 1., n.blend);
         if !n.stays {
             self.first = kit.travel(n.clip, n.start) / (n.blend + 1.);
         }
     }
     /// The clip that comes in the next tick, if there is one.
-    fn goes_on(&mut self, kit: &Rc<Kit>, list: &[Next]) {
+    fn goes_on(&mut self, kit: &Arc<Kit>, list: &[Next]) {
         if let Some(n) = list.iter().find(|n| n.at == self.clock + 1.) {
             self.next(kit, n);
         }
@@ -377,7 +404,7 @@ impl Fighter {
         // (in a clip of another fighter's file its own hair and clothes hang as they are made)
         let bones = BONES + 15;
         self.pose = self.of.pose(self.clip, self.tick);
-        self.pose.truncate(if Rc::ptr_eq(&self.of, &self.kit) { usize::MAX } else { bones });
+        self.pose.truncate(if Arc::ptr_eq(&self.of, &self.kit) { usize::MAX } else { bones });
         self.pose.extend(self.kit.model.nodes.iter().skip(self.pose.len()).map(|n| (n.t, n.r)));
         let (at, all) = self.blend;
         if at < all && self.before.len() == self.pose.len() {
@@ -389,7 +416,7 @@ impl Fighter {
     }
     /// The extra models it wears now.
     pub fn models(&self) -> &[[usize; 2]] {
-        if Rc::ptr_eq(&self.of, &self.kit) {
+        if Arc::ptr_eq(&self.of, &self.kit) {
             self.kit.models(self.clip, self.tick)
         } else {
             &[]
@@ -417,6 +444,23 @@ impl Fighter {
         } else {
             usize::from(self.crouch)
         }
+    }
+    /// Where a blow strikes, with its bones where they are.
+    fn places<'a>(&self, b: &'a Blow, mine: &[Vec3]) -> Vec<(Vec3, &'a Area)> {
+        let mut places = vec![];
+        for a in &b.hit.areas {
+            if !b.held {
+                places.push(mine[a.bone]);
+                continue;
+            }
+            // shortcut: how a thing lies in the hand is in the code that draws it. It goes on from the forearm of
+            // the hand or foot that is farthest ahead.
+            let ahead = |b: usize| (mine[b] - self.pos).dot(flat(self.face));
+            let end = LIMBS.into_iter().max_by(|&a, &b| ahead(a).total_cmp(&ahead(b))).unwrap_or(LIMBS[0]);
+            places.extend([mine[end], mine[end] + (mine[end] - mine[end - 1]).normalize_or_zero() * REACH]);
+        }
+        let Some(first) = b.hit.areas.first() else { return vec![] };
+        places.into_iter().zip(b.hit.areas.iter().chain(std::iter::repeat(first))).collect()
     }
     /// To the side, up and ahead of it, in the arena.
     fn way(&self, v: Vec3) -> Vec3 {
@@ -455,7 +499,7 @@ fn touches(p: Vec3, a: &Area, h: &Hurt, bones: &[Vec3]) -> Option<Vec3> {
 }
 
 impl Fight {
-    pub fn new(mode: Mode, level: u32, seed: u32, kits: [[Rc<Kit>; 2]; 2]) -> Self {
+    pub fn new(mode: Mode, level: u32, seed: u32, kits: [[Arc<Kit>; 2]; 2]) -> Self {
         let [a, b] = kits;
         let mut f = Self {
             mode,
@@ -479,6 +523,8 @@ impl Fight {
             seed: seed | 1,
             plans: Default::default(),
             held: [0; 2],
+            alone: false,
+            asks: None,
         };
         f.begin();
         f
@@ -642,7 +688,9 @@ impl Fight {
     fn near(&self, i: usize, air: bool) -> bool {
         let (f, o) = (&self.fighters[i], &self.fighters[1 - i]);
         let gap = o.pos - f.pos;
-        o.air == air && !o.safe() && (air || !o.hurt() || o.act == Act::Guard) && Vec2::new(gap.x, gap.z).length() < GRAB && gap.y.abs() < if f.air == air { 0.8 } else { 1.3 }
+        // (bodies of other games keep farther off, and none is taken out of the air)
+        let reach = if self.alone { GRAB + 0.3 } else { GRAB };
+        !(self.alone && air) && o.air == air && !o.safe() && (air || !o.hurt() || o.act == Act::Guard) && Vec2::new(gap.x, gap.z).length() < reach && gap.y.abs() < if f.air == air { 0.8 } else { 1.3 }
     }
 
     fn start(&mut self, i: usize, n: usize) {
@@ -990,6 +1038,10 @@ impl Fight {
 
     /// The grab holds: both play the throw's clips, the caught one its thrower's. `gap`: they are where a blow found them.
     fn catch(&mut self, i: usize, n: usize, gap: Option<f32>) {
+        if self.alone {
+            self.asks = Some(Ask::Throw(n, gap));
+            return;
+        }
         let kit = self.fighters[i].kit.clone();
         let Some(t) = &kit.moves[n].throw else { return };
         self.turn(i);
@@ -1006,7 +1058,7 @@ impl Fight {
         self.hold(1 - i, &kit, t.victim, pos + flat(face) * (t.gap + more), -face);
         (self.fighters[1 - i].air, self.fighters[1 - i].gravity) = (air, gravity);
     }
-    fn hold(&mut self, i: usize, kit: &Rc<Kit>, clip: usize, pos: Vec3, face: Vec2) {
+    fn hold(&mut self, i: usize, kit: &Arc<Kit>, clip: usize, pos: Vec3, face: Vec2) {
         let o = &mut self.fighters[i];
         o.show(kit, clip, 0., 1., 0.);
         o.act(Act::Held);
@@ -1037,6 +1089,10 @@ impl Fight {
 
     /// The partner joins. `hit`: with the other one held, else to give life back.
     fn team(&mut self, i: usize, hit: bool) {
+        if hit && self.alone {
+            self.asks = Some(Ask::Team);
+            return;
+        }
         let kit = self.fighters[i].partner.clone();
         let f = &mut self.fighters[i];
         f.show(&kit, kit.clip("team_001"), 0., 1., 2.);
@@ -1204,23 +1260,12 @@ impl Fight {
         if o.safe() {
             return None;
         }
-        m.blows.iter().enumerate().rev().filter(|&(n, b)| strikes(b, f.struck.get(n), f.clock)).find_map(|(n, b)| {
-            let mut places = vec![];
-            for a in &b.hit.areas {
-                if !b.held {
-                    places.push(mine[a.bone]);
-                    continue;
-                }
-                // shortcut: how a thing lies in the hand is in the code that draws it. It goes on from the forearm of
-                // the hand or foot that is farthest ahead.
-                let ahead = |b: usize| (mine[b] - f.pos).dot(flat(f.face));
-                let end = LIMBS.into_iter().max_by(|&a, &b| ahead(a).total_cmp(&ahead(b))).unwrap_or(LIMBS[0]);
-                places.extend([mine[end], mine[end] + (mine[end] - mine[end - 1]).normalize_or_zero() * REACH]);
-            }
-            let area = b.hit.areas.first()?;
-            let areas = b.hit.areas.iter().chain(std::iter::repeat(area));
-            places.iter().zip(areas).find_map(|(&p, a)| touches(p, a, &o.kit.hurt, other)).map(|at| (n, b.hit.clone(), at))
-        })
+        m.blows
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|&(n, b)| strikes(b, f.struck.get(n), f.clock))
+            .find_map(|(n, b)| f.places(b, mine).into_iter().find_map(|(p, a)| touches(p, a, &o.kit.hurt, other)).map(|at| (n, b.hit.clone(), at)))
     }
 
     fn guards(&self, i: usize, hit: &Hit) -> bool {
@@ -1251,12 +1296,22 @@ impl Fight {
             }
         }
         let guard = self.guards(v, hit);
+        self.land_as(i, hit, at, blow, guard);
+    }
+    /// How long a blow that lands now stuns.
+    fn stuns(&self, i: usize) -> f32 {
+        let f = &self.fighters[i];
+        (f.of.clips[f.clip].ticks - f.tick + if f.air { 10. } else { 0. }).clamp(5., 35.)
+    }
+    fn land_as(&mut self, i: usize, hit: &Hit, at: Vec3, blow: Option<usize>, guard: bool) {
+        let v = 1 - i;
+        let shot = blow.is_none();
+        let left = self.stuns(i);
         let special = match self.fighters[i].act {
             Act::Attack(n) => shot || self.fighters[i].kit.moves[n].kind != Kind::Attack,
             _ => shot,
         };
         let f = &mut self.fighters[i];
-        let left = (f.of.clips[f.clip].ticks - f.tick + if f.air { 10. } else { 0. }).clamp(5., 35.);
         let (face, high, calls) = (f.face, f.air, f.act == Act::Call && !shot);
         if let Some(left) = blow.and_then(|n| f.struck.get_mut(n)) {
             *left = (left.0.saturating_sub(1), f.clock + hit.interval.clamp(6., 12.));
@@ -1416,14 +1471,9 @@ impl Fight {
     fn fly(&mut self) {
         let mut bolts = std::mem::take(&mut self.bolts);
         bolts.retain_mut(|b| {
-            b.age += 1;
-            b.clock += 1.;
-            let high = b.at.y;
-            b.way = moved(&b.thing().path, b.clock).map_or(Vec3::ZERO, |s| along(b.face, s.0));
-            b.at += b.way;
+            let flies = b.goes_on();
             let o = &self.fighters[1 - b.owner];
-            let now = b.thing().blows.iter().enumerate().rev().find(|(_, w)| w.at <= b.clock);
-            let touch = now.filter(|&(n, w)| !o.safe() && strikes(w, b.struck.get(n), b.clock));
+            let touch = b.blow().filter(|_| !o.safe());
             let touch = touch.and_then(|(n, w)| Some((n, w.hit.clone(), w.hit.areas.iter().find_map(|a| touches(b.at, a, &o.kit.hurt, &o.bones()))?)));
             if let Some((n, hit, at)) = touch {
                 b.struck[n] = (b.struck[n].0 - 1, b.clock + hit.interval.clamp(6., 12.));
@@ -1432,8 +1482,7 @@ impl Fight {
                     return false;
                 }
             }
-            let down = b.at.y <= 0. && b.at.y < high;
-            !down && b.clock < b.thing().until && Vec2::new(b.at.x, b.at.z).length() < EDGE + 4.
+            flies && Vec2::new(b.at.x, b.at.z).length() < EDGE + 4.
         });
         // two shots end each other
         let met = |a: &Bolt| bolts.iter().find(|b| a.owner != b.owner && a.at.distance(b.at) < a.size + b.size + 0.2).map(|b| (a.at + b.at) * 0.5);

@@ -2,11 +2,11 @@
 use crate::data::{Catalog, Kit, Pose, Swung, BONES, TRAVEL};
 use crate::fight::{place, Act, Fight};
 use anyhow::{anyhow, ensure, Context, Result};
-use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use kumite_assets::console::formats::gltf_model::{self as glb, ModelData};
 use kumite_sdk::scene::{self, Filter, Light, Scene, Shadow, Surface, Vertex};
 use kumite_sdk::{self as sdk};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The numbers of the arena's meshes and textures; those of the fighters' come after them.
 const ARENA: u32 = 0;
@@ -23,7 +23,7 @@ pub fn image(id: u32, path: &str) -> Result<[u32; 2]> {
 
 /// A fighter's model on the graphics card.
 struct Actor {
-    kit: Rc<Kit>,
+    kit: Arc<Kit>,
     id: u32,
     vertices: Vec<Vertex>,
     /// The nodes that move each vertex: the node a rigid part hangs on.
@@ -35,7 +35,7 @@ struct Actor {
 }
 
 impl Actor {
-    fn new(kit: Rc<Kit>, id: u32) -> Result<Self> {
+    fn new(kit: Arc<Kit>, id: u32) -> Result<Self> {
         let m = &kit.model;
         let skin = m.prims.first().and_then(|p| p.texture).and_then(|t| m.images.get(t)).context("no clothes")?;
         ensure!(scene::material(id, [skin.width, skin.height], Filter::Sharp, &skin.rgba), "clothes refused");
@@ -54,45 +54,20 @@ impl Actor {
         ensure!(nodes.iter().zip(&m.vertices).all(|(n, v)| n.is_some() || v.joints.iter().all(|&j| (j as usize) < bones)), "a broken skin");
         ensure!(scene::mesh(id, id, Surface::Actor, true, &vertices, &m.indices), "a fighter refused");
         let rest = glb::rest_globals(&m.nodes).iter().map(Mat4::inverse).collect();
-        let named = |name: &str| m.nodes.iter().position(|n| n.name == name);
-        let swung = kit.swings.iter().map(|(i, s)| (Swung::new(m.nodes[*i].r), s.thigh().and_then(named))).collect();
-        Ok(Self { id, vertices, nodes, rest, swung, tick: 0, kit })
-    }
-
-    /// The turns of what swings, after the ticks since the last picture.
-    fn swing(&mut self, at: Mat4, pose: &mut Pose, tick: u32) {
-        let steps = tick.saturating_sub(self.tick).min(4);
-        self.tick = tick;
-        let mut now = self.kit.nodes(pose);
-        for n in 0..self.swung.len() {
-            let (i, swing) = &self.kit.swings[n];
-            let held = swing.straight && n > 0 && self.swung[n - 1].0.lowest;
-            let (s, thigh) = &mut self.swung[n];
-            let Some(parent) = self.kit.model.nodes[*i].parent else { continue };
-            // (the thigh's turn about its x, the first of its three)
-            let leg = thigh.map(|t| Mat3::from_quat(pose[t].1).z_axis).map(|z| (-z.y).atan2(z.z));
-            let on = at * now[parent];
-            for _ in 0..steps {
-                pose[*i].1 = swing.step(s, &on, pose[*i].0, leg, held);
-            }
-            if steps == 0 {
-                pose[*i].1 = Quat::from_rotation_y(s.at.y) * Quat::from_rotation_x(s.at.x);
-            }
-            now[*i] = now[parent] * Mat4::from_rotation_translation(pose[*i].1, pose[*i].0);
-        }
+        Ok(Self { id, vertices, nodes, rest, swung: kit.swung(), tick: 0, kit })
     }
 
     fn pose(&mut self, pos: Vec3, face: Vec2, pose: &Pose, models: &[[usize; 2]], tick: u32) -> Result<()> {
         let at = place(pos, face);
         let mut pose = pose.clone();
-        self.swing(at, &mut pose, tick);
+        let steps = tick.saturating_sub(self.tick).min(4);
+        self.tick = tick;
+        self.kit.clone().swing(&mut self.swung, at, &mut pose, steps);
         let m = &self.kit.model;
         let mut now: Vec<_> = self.kit.nodes(&pose).into_iter().map(|n| at * n).collect();
         // what is not worn now shrinks to a point; (no bone hangs on another one's model)
-        let hidden = self.kit.extras.iter().filter(|e| models.iter().all(|m| m[0] != **e)).chain(models.iter().map(|m| &m[1]));
-        let hidden: Vec<_> = hidden.copied().collect();
         let skin: Vec<_> = m.joints.iter().zip(&m.inverse_bind).map(|(&j, b)| now[j] * *b).collect();
-        for i in hidden {
+        for i in self.kit.hidden(models) {
             now[i] *= Mat4::from_scale(Vec3::ZERO);
         }
         let rigid: Vec<_> = now.iter().zip(&self.rest).map(|(n, r)| *n * *r).collect();
@@ -156,9 +131,9 @@ impl View {
         Ok(())
     }
 
-    fn actor(&mut self, slot: usize, kit: &Rc<Kit>) -> Result<&mut Actor> {
+    fn actor(&mut self, slot: usize, kit: &Arc<Kit>) -> Result<&mut Actor> {
         let entry = &mut self.actors[slot];
-        if !entry.as_ref().is_some_and(|a| Rc::ptr_eq(&a.kit, kit)) {
+        if !entry.as_ref().is_some_and(|a| Arc::ptr_eq(&a.kit, kit)) {
             *entry = None;
             *entry = Some(Actor::new(kit.clone(), ACTORS + slot as u32)?);
         }

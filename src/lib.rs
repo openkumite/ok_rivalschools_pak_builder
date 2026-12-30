@@ -2,6 +2,7 @@
 //! music with this project's game logic.
 use anyhow::{ensure, Context, Result};
 use image::{imageops, ImageFormat, RgbaImage};
+use ok_converter_common::disc::Disc;
 use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, Part, Renamed, Sources, Vfs};
 use ok_rival_schools_converter::pack;
 use std::io::Cursor;
@@ -73,33 +74,38 @@ impl PakBuilder for RivalSchools {
         let music = !from.get(game).is_some_and(|source| source.skip.iter().any(|s| s == MUSIC));
         // (the converter writes from several threads: the pak takes its files from a folder, in a fixed order)
         let files = job.folder(game);
-        let dest = Renamed { to: &files, name: &|path| (path.is_empty() || [SPARKS, WORDS].contains(&path) || used(path, music)).then(|| path.to_owned()) };
-        let mut index = pack::convert(&job.ctx(&dest), &disc)?;
+        convert(&disc, job, &files, music)?;
         (job.log)("[rivalschools] Writing the pak");
-        files.write("sparks.png", &cut(&files, SPARKS, [0, 0, 1024, 128])?)?;
-        let [w, h] = TILE;
-        files.write("words.png", &cut(&files, WORDS, [GOLD % TILES * w, GOLD / TILES * h, w, h])?)?;
-        files.remove_all("textures/effects")?;
-        let lists = index.as_object_mut().context("a manifest that is no object")?;
-        for unused in ["effects", "images", "tunes", "voices", "movies", "story"] {
-            lists.remove(unused);
-        }
-        // (their textures are in the models)
-        for list in ["fighters", "arenas"] {
-            for item in index[list].as_array_mut().into_iter().flatten().filter_map(|v| v.as_object_mut()) {
-                for file in ["textures", "texture", "backdrop"] {
-                    item.remove(file);
-                }
-            }
-        }
-        if !music {
-            index["music"] = serde_json::json!([]);
-        }
-        files.write("manifest.json", &serde_json::to_vec(&index)?)?;
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
         pak.take(&files)?;
         pak.finish()
     }
+}
+
+/// What the game uses of the disc, into an empty folder: its pak's `assets/`, or a part of another pak.
+pub fn convert(disc: &Disc, job: &Job, files: &dyn Vfs, music: bool) -> Result<()> {
+    let dest = Renamed { to: files, name: &|path| (path.is_empty() || [SPARKS, WORDS].contains(&path) || used(path, music)).then(|| path.to_owned()) };
+    let mut index = pack::convert(&job.ctx(&dest), disc)?;
+    files.write("sparks.png", &cut(files, SPARKS, [0, 0, 1024, 128])?)?;
+    let [w, h] = TILE;
+    files.write("words.png", &cut(files, WORDS, [GOLD % TILES * w, GOLD / TILES * h, w, h])?)?;
+    files.remove_all("textures/effects")?;
+    let lists = index.as_object_mut().context("a manifest that is no object")?;
+    for unused in ["effects", "images", "tunes", "voices", "movies", "story"] {
+        lists.remove(unused);
+    }
+    // (their textures are in the models)
+    for list in ["fighters", "arenas"] {
+        for item in index[list].as_array_mut().into_iter().flatten().filter_map(|v| v.as_object_mut()) {
+            for file in ["textures", "texture", "backdrop"] {
+                item.remove(file);
+            }
+        }
+    }
+    if !music {
+        index["music"] = serde_json::json!([]);
+    }
+    files.write("manifest.json", &serde_json::to_vec(&index)?)
 }
 
 #[cfg(test)]

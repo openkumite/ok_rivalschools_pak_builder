@@ -44,6 +44,7 @@ crate-type = ["cdylib"]
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json.workspace = true
 anyhow.workspace = true
+ok_converter_common = { git = "https://github.com/openkumite/ok_converter_common", branch = "main", default-features = false }
 ok_rival_schools_converter = { git = "https://github.com/openkumite/ok_rival_schools_converter", branch = "main" }
 ok_pak_common = { git = "https://github.com/openkumite/ok_pak_common", branch = "main", features = ["builder"] }
 

@@ -11,7 +11,7 @@ fn key(k: Key) -> Input {
 }
 /// Two mock fighters an arm apart, in a round that has begun.
 fn close(mode: Mode) -> Fight {
-    let kit = Rc::new(data::mock::kit());
+    let kit = Arc::new(data::mock::kit());
     let mut f = Fight::new(mode, 3, 1, [[kit.clone(), kit.clone()], [kit.clone(), kit]]);
     while f.phase != Phase::Play {
         f.tick(&Input::default());
@@ -181,7 +181,7 @@ fn watch(mut f: Fight) -> Vec<i32> {
 
 #[test]
 fn the_computer_finishes_a_match_the_same_way_twice() {
-    let kit = Rc::new(data::mock::kit());
+    let kit = Arc::new(data::mock::kit());
     let new = || Fight::new(Mode::Watch, 5, 77, [[kit.clone(), kit.clone()], [kit.clone(), kit.clone()]]);
     assert_eq!(watch(new()), watch(new()));
 }
