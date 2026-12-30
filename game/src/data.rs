@@ -571,9 +571,10 @@ impl Kit {
         let throw = r.throw.as_ref().and_then(|t| {
             let (clip, victim) = (named(&t.clip)?, named(&t.victim)?);
             let mut damage = t.damage.clone();
-            if damage.is_empty() {
-                // (one whose damage is in the program's code)
-                damage.push(((self.clips[clip].ticks * 0.6).round(), 20));
+            let found: i32 = damage.iter().map(|d| d.1).sum();
+            if found < 10 {
+                // (one whose damage, or all but its first bit, is in the program's code)
+                damage.push(((self.clips[clip].ticks * 0.6).round(), 20 - found));
             }
             let close = self.nodes(&self.pose(victim, 0.))[BONES].w_axis.z < -0.7;
             let gap = if close { 0. } else { APART } - self.travel(clip, 0.).z - self.travel(victim, 0.).z;

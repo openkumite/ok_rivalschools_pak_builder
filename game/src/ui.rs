@@ -406,23 +406,8 @@ fn effects(s: &mut Screen, f: &Fight, camera: &Scene) {
         let from = [cell[0] / 1024., cell[1] / 128., cell[2] / 1024., cell[3] / 128.];
         s.out.push(Draw::Light { texture: ART.sparks, at: [x - r, y - tall, 2. * r, 2. * tall], from, tint });
     };
-    for p in &f.sparks {
-        let n = (p.age / 4).min(3) as f32;
-        let wide = if p.big { 1.1 } else { 0.7 };
-        if p.guard {
-            light(p.at, wide * 0.8, [512. + 64. * n, 0., 64., 32.], [90, 170, 255]);
-        } else {
-            light(p.at, wide, [64. * n, 0., 64., 32.], [255, 255, 255]);
-        }
-    }
-    for b in &f.bolts {
-        let wide = 0.6 + 2.3 * b.size;
-        let tint = if b.owner == 0 { [255, 190, 120] } else { [120, 190, 255] };
-        light(b.at, wide, [832., 0., 64., 32.], tint);
-        light(b.at, wide * 1.4, [704. - 192. + 64. * (b.age / 3 % 4) as f32, 0., 64., 32.], tint);
-        for k in 1..4 {
-            light(b.at - b.way * 2. * k as f32, wide * (1. - 0.2 * k as f32), [832., 0., 64., 32.], tint.map(|c| c / 3));
-        }
+    for l in f.lights() {
+        light(l.at, l.wide, l.cell, l.tint);
     }
 }
 

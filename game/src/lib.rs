@@ -486,6 +486,7 @@ impl Game for App {
         self.try_to(|g| g.draw(size));
     }
 }
+#[cfg(feature = "game")]
 sdk::game!(App);
 
 #[cfg(test)]

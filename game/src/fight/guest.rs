@@ -159,7 +159,13 @@ impl Guest {
         worn.map(|worn| kits.next().map_or(vec![], |k| k.hidden(worn)))
     }
     pub fn position(&self) -> Vec3 {
-        self.me().pos + Vec3::Y * self.floor
+        self.stands(0)
+    }
+    /// A throw's clips carry both along, and the camera and the walls follow.
+    fn stands(&self, i: usize) -> Vec3 {
+        let f = &self.fight.fighters[i];
+        let at = if matches!(f.act, Act::Throw(_) | Act::Team | Act::Held) { f.carried("own_001") } else { f.pos };
+        at + Vec3::Y * self.floor
     }
     pub fn motion(&self) -> String {
         format!("rivalschools_{}", self.me().of.clips[self.me().clip].name)
@@ -281,12 +287,10 @@ impl Guest {
     fn head(&self, i: usize) -> Option<Vec3> {
         self.shown[i].get(HEAD).map(|m| m.transform_point3(Vec3::Y * 0.1))
     }
-    /// The things thrown and the sparks, in the match's place.
-    pub fn bolts(&self) -> impl Iterator<Item = Bolt> + '_ {
-        self.fight.bolts.iter().map(|b| Bolt { at: b.at + Vec3::Y * self.floor, ..b.clone() })
-    }
-    pub fn sparks(&self) -> impl Iterator<Item = Spark> + '_ {
-        self.fight.sparks.iter().map(|s| Spark { at: s.at + Vec3::Y * self.floor, ..*s })
+    /// The sparks and the things thrown, in the match's place.
+    pub fn lights(&self) -> Vec<Glow> {
+        let up = Vec3::Y * self.floor;
+        self.fight.lights().into_iter().map(|l| Glow { at: l.at + up, ..l }).collect()
     }
 
     /// Makes no sound, for whoever does not step now.
@@ -670,7 +674,7 @@ impl Guest {
     pub fn victim(&self) -> View {
         let f = &self.fight.fighters[1];
         let taken = (LIFE - f.life) * 10000 / LIFE;
-        View { health: self.pair.map_or(0, |had| (had - taken).max(0)), position: f.pos + Vec3::Y * self.floor, forward: flat(f.face), down: f.act == Act::Lie, head: self.head(1), ..View::default() }
+        View { health: self.pair.map_or(0, |had| (had - taken).max(0)), position: self.stands(1), forward: flat(f.face), down: f.act == Act::Lie, head: self.head(1), ..View::default() }
     }
 }
 

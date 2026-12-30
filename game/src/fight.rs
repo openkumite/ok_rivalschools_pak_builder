@@ -53,6 +53,14 @@ pub enum Phase {
     /// The round is won by one, or by nobody.
     Over(Option<usize>),
 }
+/// A picture of the sheet of sparks, added to what is behind.
+pub struct Glow {
+    pub at: Vec3,
+    pub wide: f32,
+    /// Its place in the sheet of 1024×128.
+    pub cell: [f32; 4],
+    pub tint: [u8; 3],
+}
 /// What a fighter among those of other games would do with the other one, when the match lets it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ask {
@@ -466,12 +474,15 @@ impl Fighter {
     fn way(&self, v: Vec3) -> Vec3 {
         along(self.face, v)
     }
-    /// Stands where its body is: a clip may have carried it away from there.
-    fn settle(&mut self, clip: &str) {
+    /// Where its body is: a clip may have carried it away from where it stands.
+    fn carried(&self, clip: &str) -> Vec3 {
         let hip = |of: &Kit, pose: &Pose| of.nodes(pose)[BONES].w_axis.truncate();
         let was = hip(&self.kit, &self.pose);
         let will = hip(&self.kit, &self.kit.pose(self.kit.clip(clip), 0.));
-        self.pos += self.way(Vec3::new(was.x - will.x, 0., was.z - will.z));
+        self.pos + self.way(Vec3::new(was.x - will.x, 0., was.z - will.z))
+    }
+    fn settle(&mut self, clip: &str) {
+        self.pos = self.carried(clip);
     }
     fn damage(&self, points: i32) -> i32 {
         let percent = self.life * 100 / LIFE;
@@ -573,6 +584,31 @@ impl Fight {
         self.seed ^= self.seed >> 17;
         self.seed ^= self.seed << 5;
         self.seed % below.max(1)
+    }
+
+    /// The sparks and the shots.
+    pub fn lights(&self) -> Vec<Glow> {
+        let mut out = vec![];
+        let mut light = |at, wide, cell, tint| out.push(Glow { at, wide, cell, tint });
+        for p in &self.sparks {
+            let n = (p.age / 4).min(3) as f32;
+            let wide = if p.big { 1.1 } else { 0.7 };
+            if p.guard {
+                light(p.at, wide * 0.8, [512. + 64. * n, 0., 64., 32.], [90, 170, 255]);
+            } else {
+                light(p.at, wide, [64. * n, 0., 64., 32.], [255; 3]);
+            }
+        }
+        for b in &self.bolts {
+            let wide = 0.6 + 2.3 * b.size;
+            let tint = if b.owner == 0 { [255, 190, 120] } else { [120, 190, 255] };
+            light(b.at, wide, [832., 0., 64., 32.], tint);
+            light(b.at, wide * 1.4, [512. + 64. * (b.age / 3 % 4) as f32, 0., 64., 32.], tint);
+            for k in 1..4 {
+                light(b.at - b.way * 2. * k as f32, wide * (1. - 0.2 * k as f32), [832., 0., 64., 32.], tint.map(|c| c / 3));
+            }
+        }
+        out
     }
 
     pub fn tick(&mut self, input: &Input) {
