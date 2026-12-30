@@ -16,6 +16,31 @@ const WORDS: &str = "textures/effects/ceft1_01.png";
 const TILES: u32 = 7;
 const TILE: [u32; 2] = [768, 256];
 const GOLD: u32 = 104;
+/// The fighters who throw something, and in which of the palettes of their own sheet of effects it is shown.
+// shortcut: the palettes are chosen by eye, until the moves' own choice is read
+const SHOTS: [(&str, u32); 16] = [
+    ("pl01", 1),
+    ("pl02", 0),
+    ("pl03", 18),
+    ("pl04", 8),
+    ("pl05", 3),
+    ("pl06", 1),
+    ("pl07", 4),
+    ("pl10", 0),
+    ("pl11", 5),
+    ("pl12", 0),
+    ("pl13", 0),
+    ("pl16", 1),
+    ("pl17", 5),
+    ("pl18", 20),
+    ("pl19", 3),
+    ("pl20", 0),
+];
+/// Each palette has a square of this size on those sheets.
+const SQUARE: u32 = 256;
+fn own_sheet(id: &str) -> String {
+    format!("textures/effects/{id}0_01.png")
+}
 
 pub const GAME: Game = Game {
     id: "rivalschools",
@@ -84,11 +109,19 @@ impl PakBuilder for RivalSchools {
 
 /// What the game uses of the disc, into an empty folder: its pak's `assets/`, or a part of another pak.
 pub fn convert(disc: &Disc, job: &Job, files: &dyn Vfs, music: bool) -> Result<()> {
-    let dest = Renamed { to: files, name: &|path| (path.is_empty() || [SPARKS, WORDS].contains(&path) || used(path, music)).then(|| path.to_owned()) };
+    let sheet = |path: &str| [SPARKS, WORDS].contains(&path) || SHOTS.iter().any(|s| own_sheet(s.0) == path);
+    let dest = Renamed { to: files, name: &|path| (path.is_empty() || sheet(path) || used(path, music)).then(|| path.to_owned()) };
     let mut index = pack::convert(&job.ctx(&dest), disc)?;
     files.write("sparks.png", &cut(files, SPARKS, [0, 0, 1024, 128])?)?;
     let [w, h] = TILE;
     files.write("words.png", &cut(files, WORDS, [GOLD % TILES * w, GOLD / TILES * h, w, h])?)?;
+    for (id, palette) in SHOTS {
+        let from = own_sheet(id);
+        let data = files.read(&from).with_context(|| format!("the conversion has no {from}"))?;
+        let columns = image::ImageReader::with_format(Cursor::new(data), ImageFormat::Png).into_dimensions()?.0 / SQUARE;
+        let place = [palette % columns * SQUARE, palette / columns * SQUARE, SQUARE, SQUARE];
+        files.write(&format!("effects/{id}.png"), &cut(files, &from, place)?)?;
+    }
     files.remove_all("textures/effects")?;
     let lists = index.as_object_mut().context("a manifest that is no object")?;
     for unused in ["effects", "images", "tunes", "voices", "movies", "story"] {
